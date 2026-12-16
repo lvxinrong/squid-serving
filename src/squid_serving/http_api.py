@@ -26,6 +26,9 @@ from squid_serving.stream_buffer import (
     QueueFullError,
     StreamEventBuffer,
 )
+from squid_serving.scheduler.timeout import RequestTimeoutMonitor
+from contextlib import contextmanager
+
 
 
 
@@ -97,6 +100,47 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
             "request_id": request_id,
             "status": state.value,
         })
+
+    @contextmanager
+    def _monitored_slot(self, schedule_request):
+        request_timeout = RequestTimeoutMonitor(
+            scheduler=self.server.scheduler,
+            request_id=schedule_request.request_id,
+            timeout_seconds=self.server.request_timeout_seconds,
+        )
+        scheduler = self.server.scheduler
+        ticket = scheduler.submit(schedule_request)
+        request_timeout.start()
+        acquired = False
+
+        try:
+            try:
+                scheduler.acquire(ticket)
+                acquired = True
+            except RequestCancelledError:
+                if request_timeout.expired:
+                    status = 504
+                    error = "request_timeout"
+                else:
+                    status = 409
+                    error = "request_cancelled"
+
+                self._send_json(status, {
+                    "request_id": schedule_request.request_id,
+                    "error": error,
+                })
+
+            try:
+                yield (
+                    ticket if acquired else None,
+                    request_timeout,
+                )
+            finally:
+                if acquired:
+                    scheduler.release(ticket)
+        finally:
+            request_timeout.close()
+
 
     def _abort_connection(self):
         try:
@@ -173,7 +217,12 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
             session_id=session_id,
         )
 
-        with self.server.scheduler.slot(schedule_request) as ticket:
+        with self._monitored_slot(schedule_request) as (
+            ticket,
+            request_timeout,
+        ):
+            if ticket is None:
+                return
             try:
                 turn = self.server.session_manager.prepare_turn(
                     session_id,
@@ -265,8 +314,6 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
                 abort=self._abort_connection,
             )
             writer.start()
-
-
             processor = OutputProcessor(tokenizer)
             stream = stream_generation(
                 self.server.model,
@@ -371,9 +418,11 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
                         self.server.scheduler.fail(ticket)
                 return
 
+
             except RequestCancelledError:
+                finish_reason = "timeout" if request_timeout.expired else "cancelled"
                 try:
-                    self._write_error_event(writer, schedule_request.request_id, "cancelled")
+                    self._write_error_event(writer, schedule_request.request_id, finish_reason,)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 
@@ -480,6 +529,8 @@ class ModelHTTPServer(ThreadingHTTPServer):
         kv_bytes_per_token: int,
         output_queue_size: int = 64,
         output_put_timeout_seconds: float = 1.0,
+        request_timeout_seconds: float = 30.0,
+
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -491,6 +542,7 @@ class ModelHTTPServer(ThreadingHTTPServer):
         self.kv_bytes_per_token = kv_bytes_per_token
         self.output_queue_size = output_queue_size
         self.output_put_timeout_seconds = output_put_timeout_seconds
+        self.request_timeout_seconds = request_timeout_seconds
         super().__init__(address, GenerationRequestHandler)
 
 

@@ -82,7 +82,10 @@ def main():
         scheduler=scheduler,
         memory_budget=memory_budget,
         kv_bytes_per_token=kv_bytes_per_token,
-
+        request_timeout_seconds=float(os.environ.get(
+            "SQUID_REQUEST_TIMEOUT_SECONDS",
+            "30",
+        )),
     )
 
 

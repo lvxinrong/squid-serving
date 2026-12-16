@@ -7,13 +7,14 @@ import torch
 from squid_serving.memory import MemoryBudgetManager
 from squid_serving.cache import InMemoryKVCacheManager
 from squid_serving.http_api import ModelHTTPServer
-from squid_serving.scheduler import FIFOScheduler
+from squid_serving.scheduler import FIFOScheduler, ScheduleRequest
 from squid_serving.session import (
     InMemorySessionStore,
     SessionManager,
 )
 import pytest
 from urllib.error import HTTPError
+import time
 
 
 class FakeTokenizer:
@@ -357,6 +358,147 @@ def test_cancel_during_prefill_does_not_commit_session():
 
     finally:
         model.allow_forward.set()
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)
+
+
+def test_timeout_during_prefill_does_not_commit_session():
+    session_store = InMemorySessionStore()
+    scheduler = FIFOScheduler()
+    model = BlockingModel()
+    server = ModelHTTPServer(
+        ("127.0.0.1", 0),
+        model=model,
+        tokenizer=FakeTokenizer(),
+        device=torch.device("cpu"),
+        session_manager=SessionManager(session_store),
+        kv_cache_manager=InMemoryKVCacheManager(),
+        scheduler=scheduler,
+        memory_budget=MemoryBudgetManager(1_000_000),
+        kv_bytes_per_token=1,
+        request_timeout_seconds=0.05,
+    )
+    port = server.server_address[1]
+    server_thread = threading.Thread(
+        target=server.serve_forever,
+        daemon=True,
+    )
+    server_thread.start()
+
+    responses = {}
+    responses["headers_ready"] = threading.Event()
+
+    def generate():
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/generate",
+            data=json.dumps({
+                "prompt": "A",
+                "max_new_tokens": 8,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+
+        with urllib.request.urlopen(request, timeout=5) as response:
+            responses["request_id"] = response.headers["X-Request-ID"]
+            responses["headers_ready"].set()
+            body = response.read().decode("utf-8")
+
+        responses["events"] = [
+            json.loads(line.removeprefix("data: "))
+            for line in body.splitlines()
+            if line.startswith("data: ")
+        ]
+
+    request_thread = threading.Thread(
+        target=generate,
+        daemon=True,
+    )
+
+    try:
+        request_thread.start()
+        assert model.started.wait(1)
+        assert responses["headers_ready"].wait(1)
+
+        request_id = responses["request_id"]
+        deadline = time.monotonic() + 1
+
+        while time.monotonic() < deadline:
+            state = scheduler.tracker.current_state(request_id)
+
+            if state == RequestState.CANCELLING:
+                break
+
+            time.sleep(0.005)
+        else:
+            pytest.fail("请求没有进入超时取消状态")
+
+        model.allow_forward.set()
+        request_thread.join(timeout=5)
+        assert not request_thread.is_alive()
+
+        final_done = done_event(responses["events"])
+        assert final_done["finish_reason"] == "timeout"
+        assert session_store._sessions == {}
+        assert scheduler.tracker.current_state(
+            request_id
+        ) == RequestState.CANCELLED
+    finally:
+        model.allow_forward.set()
+        request_thread.join(timeout=2)
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)
+
+
+def test_timeout_while_waiting_returns_504():
+    session_store = InMemorySessionStore()
+    scheduler = FIFOScheduler()
+    server = ModelHTTPServer(
+        ("127.0.0.1", 0),
+        model=FakeModel(),
+        tokenizer=FakeTokenizer(),
+        device=torch.device("cpu"),
+        session_manager=SessionManager(session_store),
+        kv_cache_manager=InMemoryKVCacheManager(),
+        scheduler=scheduler,
+        memory_budget=MemoryBudgetManager(1_000_000),
+        kv_bytes_per_token=1,
+        request_timeout_seconds=0.05,
+    )
+
+    blocker = scheduler.submit(ScheduleRequest(
+        request_id="blocker",
+        session_id=None,
+    ))
+    scheduler.acquire(blocker)
+
+    port = server.server_address[1]
+    server_thread = threading.Thread(
+        target=server.serve_forever,
+        daemon=True,
+    )
+    server_thread.start()
+
+    try:
+        with pytest.raises(HTTPError) as caught:
+            post(port, {
+                "prompt": "A",
+                "max_new_tokens": 1,
+            })
+
+        assert caught.value.code == 504
+
+        body = json.loads(caught.value.read())
+        assert body["error"] == "request_timeout"
+        assert scheduler.tracker.current_state(
+            body["request_id"]
+        ) == RequestState.CANCELLED
+        assert session_store._sessions == {}
+    finally:
+        scheduler.finish(blocker)
+        scheduler.release(blocker)
         server.shutdown()
         server.server_close()
         server_thread.join(timeout=2)
