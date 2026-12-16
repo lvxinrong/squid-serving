@@ -1,0 +1,23 @@
+[project]
+name = "squid-serving"
+version = "0.1.0"
+description = "A minimal LLM serving runtime built from first principles."
+authors = [
+    { name = "lvxinrong", email = "825883336@qq.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "squid-llms",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+squid-llms = { path = "../squid-llms", editable = true }
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
