@@ -18,10 +18,11 @@ from squid_serving.lifecycle import TTLCacheLifecycle
 
 
 SERVING_ROOT = Path(__file__).resolve().parents[1]
+# 所以当前 Serving 依赖旁边 squid-llms 里的模型实现和权重目录，不是完全自包含的服务。
 LLMS_ROOT = SERVING_ROOT.parent / "squid-llms"
 MODEL_DIR = LLMS_ROOT / "data/model_pth/qwen3/qwen3-0_6b"
 
-
+# 定位模型 → 加载组件 → 计算配置 → 装配 Server → 启动与关闭
 def main():
     session_store = InMemorySessionStore()
     session_manager = SessionManager(session_store)
@@ -45,7 +46,8 @@ def main():
         (),
         dtype=next(model.parameters()).dtype,
     ).element_size()
-
+    # 本次请求需要预留多少kv预算的单价
+    # 预计 KV 字节数 = 预计 Token 数 × kv_bytes_per_token
     kv_bytes_per_token = (
         config["num_hidden_layers"]
         * 2
@@ -53,14 +55,14 @@ def main():
         * config["head_dim"]
         * dtype_size
     )
-
+    # KV Cache 的字节预算账本。
     memory_budget = MemoryBudgetManager(
         int(os.environ.get(
             "SQUID_KV_BUDGET_BYTES",
             str(64 * 1024 * 1024),
         ))
     )
-
+    # 闲置TTL的惰性淘汰包装器
     cache_lifecycle = TTLCacheLifecycle(
         kv_cache_manager,
         memory_budget,

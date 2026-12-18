@@ -102,7 +102,7 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
         })
 
     @contextmanager
-    def _monitored_slot(self, schedule_request):
+    def _monitored_slot(self, schedule_request: ScheduleRequest):
         request_timeout = RequestTimeoutMonitor(
             scheduler=self.server.scheduler,
             request_id=schedule_request.request_id,
@@ -174,16 +174,18 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "not_found"})
 
     def do_POST(self):
+        # 路径判断 cancel调用 _handle_cancel_request
         if self.path == "/v1/cancel":
             self._handle_cancel_request()
             return
-
+        # 如果请求不是 generate 返回 404
         if self.path != "/v1/generate":
             self._send_json(404, {"error": "not_found"})
             return
 
 
         try:
+            # 读取请求的body
             payload = self._read_json()
             prompt = payload.get("prompt")
             session_id = payload.get("session_id")
@@ -191,6 +193,8 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
 
             if not isinstance(prompt, str) or not prompt.strip():
                 raise ValueError("prompt 必须是非空字符串")
+            # 判断session_id 非空的情况下，必须是字符串切不能全是空格
+            # strip() 的作用是：去掉字符串首尾的空白字符，返回一个新字符串。
             if session_id is not None and (
                 not isinstance(session_id, str)
                 or not session_id.strip()
@@ -200,18 +204,18 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
                 raise ValueError("max_new_tokens 必须是整数")
             if not 1 <= max_new_tokens <= 128:
                 raise ValueError("max_new_tokens 必须在 1～128 之间")
-
-
-
+        # 必要key不存在的情况下，返回error
         except KeyError as error:
             self._send_json(404, {
                 "error": error.args[0],
             })
             return
+        # json value解析异常
         except ValueError as error:
             self._send_json(400, {"error": str(error)})
             return
-
+        # 创建 ScheduleRequest 包括 request_id 是每次请求一个新的 uuid4
+        # session_id 可能为null
         schedule_request = ScheduleRequest(
             request_id=uuid4().hex,
             session_id=session_id,
@@ -221,14 +225,30 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
             ticket,
             request_timeout,
         ):
+            # 表示请求在排队阶段已经因取消或超时而结束，并且响应已经发出，所以这里直接 return，不能再进入后面的生成流程。
+            # ticket的创建是在 FIFOScheduler submit的时候 ticket = object()
+            # ticket：Scheduler 内部使用，代表这次排队和执行资格
             if ticket is None:
                 return
+            # prepare_turn() 是准备本轮
+            # prepare_turn 主要负责两件事，一个是session_id 为空的情况下，初始化session信息
+            # 组装prompt，把当前用户的输入放入到message中, 如果session已经存在，则把用户的历史对话信息和当前的请求组合在一起
+            # SessionTurn(
+            #     session=session,
+            #     messages=messages,
+            #     user_input=user_input,
+            #     committed=False, // 这个是SessionTurn的默认值 默认是false 不在prepare_turn中赋值
+            # )
             try:
                 turn = self.server.session_manager.prepare_turn(
                     session_id,
                     prompt,
                 )
+            # 这里的KeyError是捕获 InMemorySessionStore 的 get方法中主动抛出的 当session_id不存在的时候
+            # 客户端指定了一个 Session，但 Store 里找不到它，返回 404。
+            # session_id 非法的异常处理
             except KeyError as error:
+                # 已经进入了with self._monitored_slot(schedule_request)。 当前执行槽已经由这个 ticket 占用
                 self.server.scheduler.fail(ticket)
                 self._send_json(404, {
                     "request_id": schedule_request.request_id,
@@ -237,17 +257,27 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
                 return
 
             tokenizer = self.server.tokenizer
+            # 编码本次请求 turn.messages 这里是 message -> token_ids
+            # turn.messages
+            # → 按模型的 Chat Template 组织角色与特殊标记
+            # → Tokenizer 编码
+            # → token_ids
+            # 把多轮消息转换成模型认识的输入格式，为后面的 Prefill 做准备。
             encoded = tokenizer.apply_chat_template(
                 turn.messages,
                 tokenize=True,
+                # add_generation_prompt=True：在输入末尾补上“助手开始回答”的提示标记，让模型知道接下来应该生成助手回复，而不是继续生成用户内容。
                 add_generation_prompt=True,
                 return_tensors="pt",
                 return_dict=True,
             )
             full_input_ids = encoded.input_ids.to(self.server.device)
             full_input_list = full_input_ids[0].tolist()
-
+            # session的 kv cache处理
+            # 通过 session_id 获取 kv cache manager中保存的相关kv cache
+            # 这次能复用多少，还需要重新计算哪些 Token。
             reuse = resolve_cache_reuse(
+                # 查找并准备可复用的 KV Cache
                 self.server.kv_cache_manager.get(
                     turn.session.session_id
                 ),
@@ -259,32 +289,44 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
                 dtype=torch.long,
                 device=self.server.device,
             )
-
+            # 本轮生成结束后，整个 Session 的 KV 中最多可能有多少个 Token
+            # max_new_tokens - 1 的含义是 最后一个采样出来的 Token 只作为输出返回，不会再送回模型执行下一次 Forward，因此不会进入 KV。
             estimated_final_tokens = (
                     reuse.position_offset
                     + input_ids.shape[1]
                     + max(0, max_new_tokens - 1)
             )
+            # 把最大 Token 数换算成最大 KV 字节数
+            # kv_bytes_per_token 是在 server创建的时候就已经计算好了
             estimated_final_bytes = (
                     estimated_final_tokens
                     * self.server.kv_bytes_per_token
             )
-
+            # 生成之前的 kv cache 大小
             previous_bytes = (
                 self.server.memory_budget.session_bytes(
                     turn.session.session_id
                 )
             )
+            # 预计最大kv cache 字节数 - 历史kv cache 字节数
+            # 除了这个 Session 已经入账的旧 KV 之外，本轮最多还需要追加多少预算。
             additional_bytes = max(
                 0,
                 estimated_final_bytes - previous_bytes,
             )
+            # estimated_final_bytes：最终总共最多需要多少
+            # previous_bytes：这个 Session 以前已经入账多少
+            # additional_bytes：本轮还需要额外预留多少
 
             try:
+                # 申请预算额度
+                # 预留成功：返回 reservation，表示本轮获得了一笔预算凭证，可以继续生成。
+                # 预算不足：抛出 MemoryBudgetExceeded，将请求标记为 FAILED，返回 HTTP 503 insufficient_memory。
                 reservation = self.server.memory_budget.reserve(
                     additional_bytes
                 )
             except MemoryBudgetExceeded as error:
+                # 预算申请失败也必须释放 ticket 对应的执行槽
                 self.server.scheduler.fail(ticket)
                 self._send_json(503, {
                     "request_id": schedule_request.request_id,
@@ -292,8 +334,14 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
                     "detail": str(error),
                 })
                 return
-
+            # 这次生成响应结束后，关闭当前 HTTP 连接，不再复用它处理下一个请求。
             self.close_connection = True
+            # 建立连接
+            # → 返回 SSE 响应头
+            # → 持续写入 Token 事件
+            # → 写入 done 或错误事件
+            # → 请求处理结束
+            # → 关闭连接
             self.send_response(200)
             self.send_header(
                 "Content-Type",
@@ -301,20 +349,40 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
             )
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")
+            # close_connection = True：告诉服务端 Handler，完成后关闭
+            # Connection: close：告诉客户端，这条连接不会继续复用
             self.send_header("Connection", "close")
             self.send_header("X-Request-ID", schedule_request.request_id)
             self.end_headers()
-
+            # 有界流式事件队列 可以用于控制上下游的速率匹配。它缓冲的是这次请求即将发送的 SSE 事件：
+            # 生成端生产事件
+            # → buffer 暂存事件
+            # → SSEWriter 消费事件并写入客户端
             buffer = StreamEventBuffer(
                 self.server.output_queue_size
             )
+            # sse流式输出的执行类。异步的，负责从buffer中获取需要写入sse的事件，类似消费端
+            # SSEWriter 使用独立的后台线程消费队列
             writer = SSEWriter(
                 buffer,
                 self._write_sse,
                 abort=self._abort_connection,
             )
             writer.start()
+            # 输出处理器
+            # token_id
+            #    ↓
+            # IncrementalDetokenizer
+            #    ↓
+            # 得到本次新增的文本 delta
+            #    ↓
+            # 封装成 SSE 事件字节
             processor = OutputProcessor(tokenizer)
+            # 包含 yield 的函数，被调用时不会立刻执行函数体，而是先返回一个生成器对象。
+            # 真正可以拿到 yield的返回的方式是 next(stream)
+            # 生成器里的 return 用来结束迭代，返回值放在 StopIteration.value 中
+            #Python yield / next ≈ Java 单线程 Iterator 的状态式拉取
+            #Python StreamEventBuffer + 两个线程 ≈ Java 有界 BlockingQueue 的生产者 / 消费者
             stream = stream_generation(
                 self.server.model,
                 input_ids,
@@ -326,42 +394,72 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
 
             try:
                 while True:
+                    # 每次调用 next(stream) 推动下一次模型计算之前 检查是否已经进入 CANCELLING
+                    # → 如果是，抛出 RequestCancelledError
+                    # → 不再开始下一次 Forward
                     if self.server.scheduler.is_cancelling(ticket):
                         raise RequestCancelledError(
                             schedule_request.request_id
                         )
-
+                    # 调用next(stream) 获取每次输出
                     try:
+                        # 生成的next_token_id
                         token_id = next(stream)
                     except StopIteration as stop:
+                        # 生成结束后，通过StopIteration.value 获取 stream_generation 最终的return 内容
                         result = stop.value
                         break
 
+                    # 单次生成之后 再次检查是否已经进入了 CANCELLING 类似对于整个generate过程增加了一个切面，再调用前和调用后都检查一下
+                    # 显式写出的两个取消观察点
+                    """
+                    next(stream) 前
+                    → 如果已经取消，不再启动新的模型计算
+                    
+                    next(stream)
+                    → 推动生成器执行，得到一个 token_id
+                    → 或捕获 StopIteration，取出最终 result
+                    
+                    next(stream) 后
+                    → 如果 Forward 期间收到取消，不再处理这个新 Token
+                    """
                     if self.server.scheduler.is_cancelling(ticket):
                         raise RequestCancelledError(
                             schedule_request.request_id
                         )
-
+                    # 把生成的 token_id 封装一个event
+                    # processor.process 它先进行增量解码，只有产生了新的可发送文本，才封装成事件。因此 event 可能是 None，这时不需要投递。
                     event = processor.process(token_id)
                     if event is not None:
+                        # 把事件提交给 SSEWriter
+                        # writer.emit()
+                        # → 将事件放入 buffer
+                        # → SSEWriter 后台线程取出
+                        # → 真正写入 socket
                         writer.emit(
                             event,
+                            # 队列已满时，生产者等待空位的时间
                             timeout=self.server.output_put_timeout_seconds,
                         )
-
+                # 本轮助手已经解码出的完整文本 它会在后面提交 Session 时作为 assistant 消息保存
                 assistant_output = processor.detokenizer.emitted_text
+                # 根据最终真实的 past_kv 张量，计算整个 Session 当前 KV Cache 的实际字节数
                 actual_kv_bytes = kv_cache_nbytes(result.past_kv)
-
+                # 这里，有点奇怪，不过第一版先这样，我理解这种不应该在结束后再检查
+                # 防御性检查
                 if actual_kv_bytes > estimated_final_bytes:
                     raise MemoryBudgetExceeded(
                         "真实 KV 字节数超过本轮预留上限"
                     )
-
+                # 也就是生成结束后的最后一次取消检查点
+                # 生成结束后、尝试提交之前的最后一次显式取消检查
                 if self.server.scheduler.is_cancelling(ticket):
                     raise RequestCancelledError(
                         schedule_request.request_id
                     )
-
+                # 状态机流转，开始提交本轮生成的结果
+                # begin_commit() 是获得提交资格、建立提交边界
+                # 状态从 RUNNING -> COMMITTING
                 try:
                     self.server.scheduler.begin_commit(ticket)
                 except ValueError as error:
@@ -369,15 +467,18 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
                         schedule_request.request_id
                     ) from error
 
-
+                # 提交本轮的文本对话历史 是文本 kv cache和预算在后面分别处理
                 self.server.session_manager.commit_turn(
                     turn,
                     assistant_output,
                 )
-
+                # session_id的全量token_id list
+                # full_sequence_ids 记录逻辑上的完整序列，但不一定全部都已经进入 KV Cache。
                 full_sequence_ids = (
                         full_input_list + result.generated_token_ids
                 )
+                # 本轮新增的kv cache保存 第一版本好像是全量覆盖了 kv cache
+                # 按 session_id 整体替换旧的 CacheEntry，不是只保存一个增量片段。
                 self.server.kv_cache_manager.save(
                     turn.session.session_id,
                     SessionCacheEntry(
@@ -386,13 +487,20 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
                         cached_token_count=result.num_computed_tokens,
                     ),
                 )
-
+                # 内存账本提交，用于记录实际上的kv cache bytes
+                # reservation 一开始申请的预算凭证
+                # 更新内存账本中该 Session 的已用 KV 空间
+                # commit_session() 主要做三件事：
+                # 1 校验真实 KV 没有超过本轮允许的上限；
+                # 2 更新该 Session 的实际 KV 入账值；
+                # 3 将本轮 reservation 从“待提交的预留”中移除。
                 self.server.memory_budget.commit_session(
                     turn.session.session_id,
                     actual_kv_bytes,
                     reservation,
                 )
-
+                # 提交生成结束后的写入事件，类似生成结束后的汇总信息
+                # 结果已经提交，现在向客户端投递本轮完成事件和统计信息。
                 writer.emit(sse_event({
                     "done": True,
                     "session_id": turn.session.session_id,
@@ -406,9 +514,9 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
                     ),
                 }), timeout=self.server.output_put_timeout_seconds)
 
+                # 状态机更新 流转到 FINISH 状态，本轮对话结束
+                # COMMITTING → FINISHED 表示 本轮请求已经成功完成，包括结果提交和 done 事件投递。
                 self.server.scheduler.finish(ticket)
-
-
 
             except (BrokenPipeError, ConnectionResetError):
                 if not self.server.scheduler.is_cancelling(ticket):
@@ -417,7 +525,6 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
                     except RuntimeError:
                         self.server.scheduler.fail(ticket)
                 return
-
 
             except RequestCancelledError:
                 finish_reason = "timeout" if request_timeout.expired else "cancelled"
@@ -449,13 +556,26 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError):
                     pass
             finally:
+                # 释放申请的预算凭证，之前不是处理过 memory_budget么
+                # 无论成功还是异常，都收掉预算和 Writer，避免遗留后台工作。
                 self.server.memory_budget.release_if_active(
+                    # 凭证还在活动预留里就释放；已经被提交结算了，就不要重复释放。
                     reservation
                 )
+                # 先优雅关闭，实在不行再中止
+                # writer.close() 关闭的是队列，不是线程
+                # 表示不再接受新事件，并唤醒等待中的生产者和消费者。
+                # 如果队列里还有事件，SSEWriter 会先把它们消费完；当队列已空且已关闭时，buffer.get() 抛出 QueueClosedError，Writer 线程正常退出。
                 writer.close()
+                # 是等待后台线程结束 当前请求线程最多等待 1 秒，让 SSEWriter 把剩余事件写完并退出。
                 writer.join(timeout=1)
-
+                # 等待 1 秒后线程仍未退出，通常说明它可能卡在网络写入等位置，不能再继续等。
                 if writer.thread.is_alive():
+                    # abort会做一下动作:
+                    # 关闭 buffer
+                    # → 调用 _abort_connection()
+                    # → shutdown / close socket
+                    # → 尝试让阻塞中的 Writer 尽快退出
                     writer.abort()
                     writer.join(timeout=1)
 
