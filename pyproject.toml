@@ -2,9 +2,12 @@
 name = "squid-serving"
 version = "0.1.0"
 description = "A minimal LLM serving runtime built from first principles."
+readme = "README.md"
 authors = [
     { name = "lvxinrong", email = "825883336@qq.com" }
 ]
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "squid-llms",
