@@ -18,6 +18,11 @@ class StaticBatchResult:
     num_computed_tokens: int
     requests: list[BatchRequestResult]
 
+@dataclass
+class VariableBatchResult:
+    requests: list[BatchRequestResult]
+
+
 # 增加多行 KV 过滤辅助函数
 def _take_batch_rows(value, rows: list[int]):
     if isinstance(value, torch.Tensor):
@@ -209,5 +214,146 @@ def stack_past_kv(entries):
         for entry in entries
     ])
 
+def run_variable_batch(
+    model,
+    input_ids: torch.Tensor,
+    max_new_tokens: int,
+    initial_past_kv,
+    position_offsets: list[int],
+    history_mask: torch.Tensor,
+    eos_id: int | None = None,
+) -> VariableBatchResult:
+
+    if input_ids.ndim != 2:
+        raise ValueError("input_ids 必须是 [B, T]")
+    if input_ids.shape[0] < 1 or input_ids.shape[1] < 1:
+        raise ValueError("Batch 和 Token 序列不能为空")
+    if max_new_tokens < 1:
+        raise ValueError("max_new_tokens 必须大于 0")
+    if initial_past_kv is None:
+        raise ValueError("变长 Batch 需要提供 initial_past_kv")
+    if history_mask is None:
+        raise ValueError("变长 Batch 需要提供 history_mask")
+
+    batch_size, input_length = input_ids.shape
+
+    if len(position_offsets) != batch_size:
+        raise ValueError("position_offsets 必须覆盖每个 Batch 行")
+    if any(offset < 0 for offset in position_offsets):
+        raise ValueError("position_offsets 不能小于 0")
+    if history_mask.ndim != 2 or history_mask.shape[0] != batch_size:
+        raise ValueError("history_mask 的 Batch 维必须与输入一致")
+
+    request_results = [
+        BatchRequestResult(
+            generated_token_ids=[],
+            past_kv = None,
+            num_computed_tokens=(offset + input_length),
+            finish_reason="length",
+        )
+        for offset in position_offsets
+    ]
+
+    active_indices = list(range(batch_size))
+    active_position_offsets = [
+        offset + input_length for offset in position_offsets
+    ]
+
+    with torch.no_grad():
+        logits, past_kv = model(
+            input_ids,
+            past_kv=initial_past_kv,
+            use_cache=True,
+            position_offsets = position_offsets,
+            history_mask = history_mask,
+        )
+
+        active_history_mask = torch.cat([
+            history_mask,
+            torch.ones(
+                (batch_size, input_length),
+                dtype=torch.bool,
+                device=input_ids.device,
+            ),
+
+        ], dim = 1)
+
+        for step in range(max_new_tokens):
+            next_tokens = sample_next(
+                logits[:, -1, :],
+                temperature=0.0,
+            )
+            token_ids = next_tokens.reshape(-1).tolist()
+
+            for row, original_index in enumerate(active_indices):
+                token_id = token_ids[row]
+                request = request_results[original_index]
+                request.generated_token_ids.append(token_id)
+
+                if token_id == eos_id:
+                    request.past_kv = _take_batch_row(
+                        past_kv,
+                        row,
+                    )
+                    request.finish_reason = "eos"
+
+            if step == max_new_tokens - 1:
+                break
+
+            continuing_rows = [
+                row for row, token_id in enumerate(token_ids) if token_id != eos_id
+            ]
+
+            if not continuing_rows:
+                break
+
+            if len(continuing_rows) < len(active_indices):
+                next_tokens = next_tokens[continuing_rows]
+                past_kv = _take_batch_row(
+                    past_kv, continuing_rows
+                )
+
+                active_indices = [
+                    active_indices[row] for row in continuing_rows
+                ]
+
+                active_history_mask = active_history_mask[
+                    continuing_rows
+                ]
+
+            logits, past_kv = model(
+                next_tokens,
+                past_kv = past_kv,
+                use_cache = True,
+                position_offsets = active_position_offsets,
+                history_mask = active_history_mask,
+            )
+
+            active_position_offsets = [
+                offset + 1
+                for offset in active_position_offsets
+            ]
+
+            active_history_mask = torch.cat([
+                active_history_mask,
+                torch.ones(
+                    (len(active_indices), 1),
+                    dtype=torch.bool,
+                    device=input_ids.device,
+                ),
+            ], dim=1)
+
+            for original_index in active_indices:
+                request_results[original_index].num_computed_tokens += 1
+
+    for row, original_index in enumerate(active_indices):
+        request = request_results[original_index]
+
+        if request.past_kv is None:
+            request.past_kv = _take_batch_row(
+                past_kv, row
+            )
+
+    return VariableBatchResult(requests=request_results)
 
 
