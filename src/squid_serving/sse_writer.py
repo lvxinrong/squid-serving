@@ -4,7 +4,7 @@ from squid_serving.stream_buffer import QueueClosedError
 
 # 使用缓冲区的流式写入类
 class SSEWriter:
-    def __init__(self, buffer, write, abort=None):
+    def __init__(self, buffer, write, abort=None, on_error=None,):
         # 缓冲区
         # buffer：当前请求独立的 StreamEventBuffer；
         self.buffer = buffer
@@ -19,6 +19,7 @@ class SSEWriter:
         # shutdown socket -> close connection -> 尝试唤醒阻塞中的网络写入
         # 它只会在 abort() 时被调用，正常的 close() 不会走到这条强制中止路径。
         self.abort_callback = abort
+        self.on_error = on_error
         # 错误集合 保存后台 Writer 线程捕获的异常，供生产者线程后续读取；
         self.errors = []
         # 执行线程
@@ -77,4 +78,9 @@ class SSEWriter:
         # 关闭 buffer，通知生产者输出链路已经异常
         except Exception as error:
             self.errors.append(error)
-            self.buffer.close()
+            try:
+                if self.on_error is not None:
+                    self.on_error(error)
+            finally:
+                self.buffer.close()
+

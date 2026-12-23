@@ -13,6 +13,15 @@ import json
 import os
 from squid_serving.memory import MemoryBudgetManager
 from squid_serving.lifecycle import TTLCacheLifecycle
+from squid_serving.scheduler.continuous_dispatcher import (
+    ContinuousOutputDispatcher,
+)
+from squid_serving.scheduler.continuous_runner import (
+    ContinuousBatchRunner,
+)
+from squid_serving.scheduler.continuous_worker import (
+    ContinuousBatchWorker,
+)
 
 
 
@@ -72,6 +81,22 @@ def main():
         )),
     )
 
+    continuous_runner = ContinuousBatchRunner(
+        model=model,
+        requests=[],
+        device=device,
+        max_batch_size=3,
+    )
+    continuous_worker = ContinuousBatchWorker(
+        continuous_runner,
+        eos_id=tokenizer.eos_token_id,
+    )
+    continuous_dispatcher = ContinuousOutputDispatcher(
+        continuous_worker,
+        max_token_queue=64,
+    )
+
+
 
 
     server = ModelHTTPServer(
@@ -88,6 +113,7 @@ def main():
             "SQUID_REQUEST_TIMEOUT_SECONDS",
             "30",
         )),
+        continuous_dispatcher=continuous_dispatcher,
     )
 
 

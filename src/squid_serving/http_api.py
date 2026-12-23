@@ -28,11 +28,22 @@ from squid_serving.stream_buffer import (
 )
 from squid_serving.scheduler.timeout import RequestTimeoutMonitor
 from contextlib import contextmanager
+from squid_serving.batch_executor import (
+    commit_batch_results,
+    execute_batch,
+    prepare_batch,
+)
+from squid_serving.batch_types import BatchRequestContext
+from squid_serving.continuous_http import (
+    ContinuousHTTPHandlerMixin,
+)
 
 
 
 
-class GenerationRequestHandler(BaseHTTPRequestHandler):
+
+
+class GenerationRequestHandler(ContinuousHTTPHandlerMixin, BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def _send_json(self, status: int, data: dict):
@@ -163,6 +174,172 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
         except (QueueFullError, QueueClosedError):
             writer.abort()
 
+    def _handle_batch_generate(self):
+        try:
+            payload = self._read_json()
+            requests = payload.get("requests")
+            max_new_tokens = payload.get("max_new_tokens", 16)
+
+            if not isinstance(requests, list) or len(requests) != 2:
+                raise ValueError("requests 必须包含 2 个请求")
+            if type(max_new_tokens) is not int:
+                raise ValueError("max_new_tokens 必须是整数")
+            if not 1 <= max_new_tokens <= 128:
+                raise ValueError("max_new_tokens 必须在 1～128 之间")
+
+            normalized = []
+            for item in requests:
+                if not isinstance(item, dict):
+                    raise ValueError("每个请求必须是 JSON 对象")
+
+                request_id = item.get("request_id")
+                session_id = item.get("session_id")
+                prompt = item.get("prompt")
+
+                if not isinstance(request_id, str) or not request_id.strip():
+                    raise ValueError("request_id 必须是非空字符串")
+                if session_id is not None and (
+                    not isinstance(session_id, str)
+                    or not session_id.strip()
+                ):
+                    raise ValueError("session_id 必须是非空字符串")
+                if not isinstance(prompt, str) or not prompt.strip():
+                    raise ValueError("prompt 必须是非空字符串")
+
+                normalized.append({
+                    "request_id": request_id,
+                    "session_id": session_id,
+                    "prompt": prompt,
+                })
+
+            if len({
+                item["request_id"]
+                for item in normalized
+            }) != 2:
+                raise ValueError("request_id 不能重复")
+        except ValueError as error:
+            self._send_json(400, {"error": str(error)})
+            return
+
+        batch_request = ScheduleRequest(
+            request_id=uuid4().hex,
+            session_id=None,
+        )
+
+        with self.server.scheduler.slot(batch_request) as ticket:
+            try:
+                tokenizer = self.server.tokenizer
+                turns = []
+                contexts = []
+
+                for index, item in enumerate(normalized):
+                    turn = self.server.session_manager.prepare_turn(
+                        item["session_id"],
+                        item["prompt"],
+                    )
+                    turns.append(turn)
+
+                    encoded = tokenizer.apply_chat_template(
+                        turn.messages,
+                        tokenize=True,
+                        add_generation_prompt=True,
+                        return_tensors="pt",
+                        return_dict=True,
+                    )
+                    contexts.append(BatchRequestContext(
+                        request_id=item["request_id"],
+                        session_id=turn.session.session_id,
+                        original_index=index,
+                        input_ids=encoded.input_ids[0].tolist(),
+                    ))
+
+                prepared = prepare_batch(
+                    self.server.device,
+                    self.server.kv_cache_manager,
+                    contexts,
+                )
+                result = execute_batch(
+                    self.server.model,
+                    prepared,
+                    max_new_tokens=max_new_tokens,
+                    eos_id=tokenizer.eos_token_id,
+                )
+
+                self.server.scheduler.begin_commit(ticket)
+
+                responses = []
+                for context, turn, request, reuse in zip(
+                    contexts,
+                    turns,
+                    result.requests,
+                    prepared.reuses,
+                ):
+                    text = tokenizer.decode(
+                        request.generated_token_ids,
+                        skip_special_tokens=True,
+                        clean_up_tokenization_spaces=False,
+                    )
+                    self.server.session_manager.commit_turn(
+                        turn,
+                        text,
+                    )
+                    responses.append({
+                        "request_id": context.request_id,
+                        "session_id": context.session_id,
+                        "generated_token_ids": (
+                            request.generated_token_ids
+                        ),
+                        "text": text,
+                        "finish_reason": request.finish_reason,
+                        "num_computed_tokens": (
+                            request.num_computed_tokens
+                        ),
+                        "reused_token_count": (
+                            reuse.reused_token_count
+                        ),
+                    })
+
+                commit_batch_results(
+                    self.server.kv_cache_manager,
+                    contexts,
+                    result,
+                    pad_lengths=getattr(
+                        result,
+                        "pad_lengths",
+                        prepared.pad_lengths,
+                    ),
+                )
+
+                response = {
+                    "batch_id": batch_request.request_id,
+                    "requests": responses,
+                }
+                self.server.scheduler.finish(ticket)
+            except KeyError as error:
+                self.server.scheduler.fail(ticket)
+                self._send_json(404, {
+                    "error": error.args[0],
+                })
+                return
+            except ValueError as error:
+                self.server.scheduler.fail(ticket)
+                self._send_json(400, {
+                    "error": str(error),
+                })
+                return
+            except Exception as error:
+                self.server.scheduler.fail(ticket)
+                self.log_error("batch generation failed: %r", error)
+                traceback.print_exc()
+                self._send_json(500, {
+                    "error": "batch_generation_failed",
+                })
+                return
+
+        self._send_json(200, response)
+
+
+
 
 
 
@@ -178,6 +355,16 @@ class GenerationRequestHandler(BaseHTTPRequestHandler):
         if self.path == "/v1/cancel":
             self._handle_cancel_request()
             return
+
+        if self.path == "/v1/continuous_generate":
+            self._handle_continuous_generate()
+            return
+
+
+        if self.path == "/v1/batch_generate":
+            self._handle_batch_generate()
+            return
+
         # 如果请求不是 generate 返回 404
         if self.path != "/v1/generate":
             self._send_json(404, {"error": "not_found"})
@@ -650,7 +837,7 @@ class ModelHTTPServer(ThreadingHTTPServer):
         output_queue_size: int = 64,
         output_put_timeout_seconds: float = 1.0,
         request_timeout_seconds: float = 30.0,
-
+        continuous_dispatcher=None,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -663,7 +850,22 @@ class ModelHTTPServer(ThreadingHTTPServer):
         self.output_queue_size = output_queue_size
         self.output_put_timeout_seconds = output_put_timeout_seconds
         self.request_timeout_seconds = request_timeout_seconds
+        self.continuous_dispatcher = continuous_dispatcher
         super().__init__(address, GenerationRequestHandler)
+        if self.continuous_dispatcher is not None:
+            self.continuous_dispatcher.worker.start()
+            self.continuous_dispatcher.start()
+
+
+    def server_close(self):
+        try:
+            if self.continuous_dispatcher is not None:
+                try:
+                    self.continuous_dispatcher.close()
+                finally:
+                    self.continuous_dispatcher.worker.close()
+        finally:
+            super().server_close()
 
 
 
