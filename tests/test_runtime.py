@@ -1,5 +1,9 @@
 import torch
 import pytest
+from squid_serving.cache import (
+    SessionCacheEntry,
+    resolve_cache_reuse,
+)
 
 from squid_serving.runtime import run_generation, stream_generation
 
@@ -163,4 +167,57 @@ def test_offset_without_cache_is_rejected():
             eos_id=15,
             position_offset=3,
         )
+
+def test_prefix_mismatch_fallback_matches_full_recompute():
+    entry = SessionCacheEntry(
+        token_ids=(1, 2, 3, 4),
+        past_kv=3,
+        cached_token_count=3,
+    )
+    full_input_ids = [1, 2, 9, 4]
+
+    reuse = resolve_cache_reuse(
+        entry,
+        full_input_ids,
+    )
+
+    # 中间 Token 从 3 变成 9，旧 KV 整段失效。
+    assert reuse.input_ids == full_input_ids
+    assert reuse.past_kv is None
+    assert reuse.position_offset == 0
+    assert reuse.reused_token_count == 0
+
+    fallback_model = FakeModel([4, 5])
+    fallback_result = run_generation(
+        fallback_model,
+        torch.tensor([reuse.input_ids]),
+        max_new_tokens=2,
+        eos_id=15,
+        past_kv=reuse.past_kv,
+        position_offset=reuse.position_offset,
+    )
+
+    baseline_model = FakeModel([4, 5])
+    baseline_result = run_generation(
+        baseline_model,
+        torch.tensor([full_input_ids]),
+        max_new_tokens=2,
+        eos_id=15,
+    )
+
+    assert fallback_result.generated_token_ids == (
+        baseline_result.generated_token_ids
+    )
+    assert fallback_result.num_computed_tokens == (
+        baseline_result.num_computed_tokens
+    )
+    assert fallback_result.past_kv == baseline_result.past_kv
+
+    # 两条路径都从完整新序列开始，没有携带旧位置或旧 KV。
+    assert fallback_model.forward_inputs == (
+        baseline_model.forward_inputs
+    )
+    assert fallback_model.forward_offsets == (
+        baseline_model.forward_offsets
+    )
 

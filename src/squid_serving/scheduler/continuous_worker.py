@@ -57,15 +57,22 @@ class ContinuousBatchWorker:
 
             self._incoming.put(("submit", submission))
 
-    def cancel(self, request_id: str):
+    def cancel(
+        self,
+        request_id: str,
+        finish_reason: str = "cancelled",
+    ):
         with self._submit_lock:
             if not self._accepting:
-                raise RuntimeError("Worker 已停止接受请求")
-
+                raise RuntimeError("Worker 已停止接收请求")
             self._incoming.put((
                 "cancel",
-                {"request_id": request_id},
+                {
+                    "request_id": request_id,
+                    "finish_reason": finish_reason,
+                },
             ))
+
 
     def get_token_event(self, timeout: float | None = None):
         return self._token_events.get(timeout=timeout)

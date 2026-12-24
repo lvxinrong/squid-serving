@@ -12,12 +12,15 @@ from squid_serving.batch_step import (
     decode_one_step,
     merge_batch_step_states,
     start_batch_step,
+    finalize_batch_step,
+    complete_chunked_batch_step,
 )
 from squid_serving.batch_types import BatchRequestContext
 from squid_serving.scheduler.continuous import (
     ContinuousRequestSpec,
     ContinuousScheduleEvent,
 )
+from typing import Any
 
 # 调度信息和执行信息组合成 Runner 的一个输入
 # 一个对象负责调度时间与长度，另一个对象负责真实执行身份与输入；Runner 需要两者才能工作。
@@ -30,6 +33,14 @@ class ContinuousExecutionRequest:
     # 原始 Batch 下标是什么？
     # 本次输入 Token IDs 是什么？
     context: BatchRequestContext
+
+@dataclass
+class ContinuousPrefillProgress:
+    request: ContinuousExecutionRequest
+    input_ids: torch.Tensor
+    next_index: int
+    past_kv: Any
+
 
 @dataclass(frozen=True)
 class ContinuousTokenEvent:
@@ -124,9 +135,20 @@ class ContinuousBatchRunner:
         requests: list[ContinuousExecutionRequest], # requests：本次实验要处理的所有请求；
         device: torch.device, # device：执行设备；
         max_batch_size: int = 3, # max_batch_size：同时最多处理多少请求。
+        max_tokens_per_step: int | None = None,
     ):
+
         if max_batch_size < 1:
             raise ValueError("max_batch_size 必须大于 0")
+
+        if (
+            max_tokens_per_step is not None
+            and max_tokens_per_step < 1
+        ):
+            raise ValueError("max_tokens_per_step 必须大于 0")
+
+        self.max_tokens_per_step = max_tokens_per_step
+
 
         self.model = model
         # 按照请求的arrival_step 进行排序
@@ -170,6 +192,7 @@ class ContinuousBatchRunner:
         self.all_results = {}
         # 当前调度步
         self.step = 0
+        self.chunked_prefill = None
 
     # 把当前 state 中每个请求的结果对象，按 request_id 登记到 self.all_results。这里保存的是结果对象引用，后续结果对象更新时，字典里的同一个对象也会体现变化。
     def _capture_state(self, current_state: BatchStepState):
@@ -225,7 +248,14 @@ class ContinuousBatchRunner:
         self._next_original_index += 1
 
 
-    def cancel(self, request_id: str) -> bool:
+    def cancel(
+        self,
+        request_id: str,
+        finish_reason: str = "cancelled",
+    ) -> bool:
+        if finish_reason not in {"cancelled", "timeout"}:
+            raise ValueError("不支持的取消原因")
+
         request = next(
             (request for request in self.requests
              if request.spec.request_id == request_id
@@ -236,17 +266,30 @@ class ContinuousBatchRunner:
         if request is None or request_id in self.finished:
             return False
 
+        progress = self.chunked_prefill
+        if (
+            progress is not None
+            and progress.request.spec.request_id == request_id
+        ):
+            self.all_results[request_id] = BatchRequestResult(
+                generated_token_ids=[],
+                past_kv=progress.past_kv,
+                num_computed_tokens=progress.next_index,
+                finish_reason=finish_reason,
+            )
+            self.chunked_prefill = None
+
         result = self.all_results.get(request_id)
         if result is None:
             result = BatchRequestResult(
                 generated_token_ids=[],
                 past_kv=None,
                 num_computed_tokens=0,
-                finish_reason="cancelled",
+                finish_reason=finish_reason,
             )
             self.all_results[request_id] = result
         else:
-            result.finish_reason = "cancelled"
+            result.finish_reason = finish_reason
 
         is_active = (
             self.state is not None
@@ -381,6 +424,7 @@ class ContinuousBatchRunner:
         if pending or waiting or (
                 state is not None and state.active_indices
         ):
+            step_tokens_used = 0
             # pending 有值 且 pending中 arrival_step 最小的请求 <= 当前调度器的全局step
             # 加入到waiting队列, arrival_step > step 的请求依然保留在pending中，等待下一次循环开始
             # 把所有已经到达当前 step 的请求，从 pending 移到 waiting。
@@ -395,11 +439,118 @@ class ContinuousBatchRunner:
             # len(waiting) > 0 && had_active == false
             # 等待队列中有请求排队，并且state.active_indices.size() == 0
             # 等待队列中有请求，但本轮开始时没有活跃 Batch，因此需要启动一个新 Batch。
-            if waiting and not had_active:
-                # waiting中取最多 max_batch_size 个请求 组成一个新的批次请求 admitted
-                admitted = waiting[:self.max_batch_size]
-                # 清理waiting中已经进入到admitted的请求
+            if (
+                    waiting
+                    and not had_active
+                    and (
+                    self.chunked_prefill is not None
+                    or (
+                            self.max_tokens_per_step is not None
+                            and len(waiting[0].context.input_ids)
+                            > self.max_tokens_per_step
+                    )
+            )
+            ):
+                progress = self.chunked_prefill
+
+                if progress is None:
+                    request = waiting[0]
+                    progress = ContinuousPrefillProgress(
+                        request=request,
+                        input_ids=torch.tensor(
+                            [request.context.input_ids],
+                            dtype=torch.long,
+                            device=self.device,
+                        ),
+                        next_index=0,
+                        past_kv=None,
+                    )
+                    self.chunked_prefill = progress
+
+                input_length = progress.input_ids.shape[1]
+                start = progress.next_index
+                end = min(
+                    start + self.max_tokens_per_step,
+                    input_length,
+                )
+                chunk = progress.input_ids[:, start:end]
+
+                with torch.no_grad():
+                    logits, past_kv = self.model(
+                        chunk,
+                        past_kv=progress.past_kv,
+                        use_cache=True,
+                        position_offsets=[start],
+                    )
+
+                progress.past_kv = past_kv
+                progress.next_index = end
+                chunk_tokens = end - start
+                step_tokens_used += chunk_tokens
+
+                events.append(ContinuousScheduleEvent(
+                    step=step,
+                    action="prefill",
+                    request_ids=(
+                        progress.request.spec.request_id,
+                    ),
+                    input_tokens=chunk_tokens,
+                ))
+
+                if end == input_length:
+                    waiting.pop(0)
+                    state = complete_chunked_batch_step(
+                        progress.request.context,
+                        progress.input_ids,
+                        progress.past_kv,
+                        logits,
+                        eos_id=eos_id,
+                    )
+                    self.chunked_prefill = None
+                    self._capture_state(state)
+
+                    result = all_results[
+                        progress.request.spec.request_id
+                    ]
+                    token_events.append(ContinuousTokenEvent(
+                        step=step,
+                        request_id=(
+                            progress.request.spec.request_id
+                        ),
+                        token_id=result.generated_token_ids[-1],
+                        phase="prefill",
+                    ))
+
+            elif waiting and not had_active:
+                # # waiting中取最多 max_batch_size 个请求 组成一个新的批次请求 admitted
+                # admitted = waiting[:self.max_batch_size]
+                # # 清理waiting中已经进入到admitted的请求
+                # del waiting[:len(admitted)]
+
+                admitted = []
+                prefill_tokens = 0
+
+                for request in waiting[:self.max_batch_size]:
+                    request_tokens = len(
+                        request.context.input_ids
+                    )
+                    if (
+                        self.max_tokens_per_step is not None
+                        and prefill_tokens + request_tokens
+                        > self.max_tokens_per_step
+                    ):
+                        if not admitted:
+                            raise ValueError(
+                                "单个请求 Prefill 超过每步 Token 预算，"
+                                "等待 Chunked Prefill"
+                            )
+                        break
+
+                    admitted.append(request)
+                    prefill_tokens += request_tokens
+
                 del waiting[:len(admitted)]
+
 
                 # 记录新的admitted批次中每个请求的 input_ids的长度
                 input_lengths = set(
@@ -432,6 +583,7 @@ class ContinuousBatchRunner:
                     input_ids,
                     eos_id=eos_id,
                 )
+                step_tokens_used += prefill_tokens
                 # 把当前 BatchStepState 中每个请求的执行结果，按 request_id 登记到 all_results 中。
                 self._capture_state(state)
 
@@ -453,15 +605,179 @@ class ContinuousBatchRunner:
                         request.spec.request_id
                         for request in admitted
                     ),
+                    input_tokens=prefill_tokens,
                 ))
             # 当前已经有活跃请求 前面判断“是否从空闲状态启动新 Batch”；这里判断“是否已有 Batch 需要继续运行”。
             elif had_active:
+                # 活跃请求继续 Decode 的同时，长 Prompt 使用剩余 Token 预算逐块 Prefill
+                active_count = len(state.active_indices)
+                should_chunk = bool(
+                    waiting
+                    and active_count < self.max_batch_size
+                    and self.max_tokens_per_step is not None
+                    and (
+                        self.chunked_prefill is not None
+                        or len(waiting[0].context.input_ids)
+                        + active_count
+                        + 1
+                        > self.max_tokens_per_step
+                    )
+                )
+
+                if should_chunk:
+                    # 为旧 Batch Decode 和可能的新请求 Decode 预留位置。
+                    decode_reserve = active_count + 1
+                    available_tokens = (
+                        self.max_tokens_per_step
+                        - decode_reserve
+                    )
+
+                    if available_tokens > 0:
+                        progress = self.chunked_prefill
+
+                        if progress is None:
+                            request = waiting[0]
+                            progress = ContinuousPrefillProgress(
+                                request=request,
+                                input_ids=torch.tensor(
+                                    [request.context.input_ids],
+                                    dtype=torch.long,
+                                    device=self.device,
+                                ),
+                                next_index=0,
+                                past_kv=None,
+                            )
+                            self.chunked_prefill = progress
+
+                        input_length = (
+                            progress.input_ids.shape[1]
+                        )
+                        start = progress.next_index
+                        end = min(
+                            start + available_tokens,
+                            input_length,
+                        )
+                        chunk = progress.input_ids[
+                            :, start:end
+                        ]
+
+                        with torch.no_grad():
+                            logits, past_kv = self.model(
+                                chunk,
+                                past_kv=progress.past_kv,
+                                use_cache=True,
+                                position_offsets=[start],
+                            )
+
+                        progress.past_kv = past_kv
+                        progress.next_index = end
+                        chunk_tokens = end - start
+                        step_tokens_used += chunk_tokens
+
+                        events.append(ContinuousScheduleEvent(
+                            step=step,
+                            action="prefill",
+                            request_ids=(
+                                progress.request.spec.request_id,
+                            ),
+                            input_tokens=chunk_tokens,
+                        ))
+
+                        if end == input_length:
+                            waiting.pop(0)
+                            new_state = (
+                                complete_chunked_batch_step(
+                                    progress.request.context,
+                                    progress.input_ids,
+                                    progress.past_kv,
+                                    logits,
+                                    eos_id=eos_id,
+                                )
+                            )
+                            self._capture_state(new_state)
+
+                            request_id = (
+                                progress.request.spec.request_id
+                            )
+                            result = all_results[request_id]
+                            completed_on_prefill = (
+                                result.finish_reason == "eos"
+                                or len(
+                                    result.generated_token_ids
+                                )
+                                >= progress.request.spec.num_tokens
+                            )
+
+                            if completed_on_prefill:
+                                finalize_batch_step(new_state)
+                            else:
+                                state = merge_batch_step_states(
+                                    state,
+                                    new_state,
+                                    device=self.device,
+                                )
+                                self._capture_state(state)
+
+                            token_events.append(
+                                ContinuousTokenEvent(
+                                    step=step,
+                                    request_id=request_id,
+                                    token_id=(
+                                        result.generated_token_ids[-1]
+                                    ),
+                                    phase="prefill",
+                                )
+                            )
+                            self.chunked_prefill = None
                 # waiting.size() > 0 && active_indices.size() < max_batch_size
                 # waiting 队列有值，且当前活跃请求数量 小于 最大请求并发处理数量
-                while waiting and len(state.active_indices) < self.max_batch_size:
-                    # waiting队列获取队首的请求
-                    arrived = waiting.pop(0)
-                    # 新进入批次的请求需要先执行 prefill，也就是调用start_batch_step()
+                while (
+                        waiting
+                        and not should_chunk
+                        and len(state.active_indices)
+                        < self.max_batch_size
+                ):
+                    arrived = waiting[0]
+                    prefill_tokens = len(
+                        arrived.context.input_ids
+                    )
+                    decode_tokens = (
+                        len(state.active_indices) + 1
+                    )
+
+                    if (
+                        self.max_tokens_per_step is not None
+                        and step_tokens_used
+                        + prefill_tokens
+                        + decode_tokens
+                        > self.max_tokens_per_step
+                    ):
+                        break
+
+                    waiting.pop(0)
+
+                    # # 新进入批次的请求需要先执行 prefill，也就是调用start_batch_step()
+                    # new_state = start_batch_step(
+                    #     self.model,
+                    #     [arrived.context],
+                    #     torch.tensor(
+                    #         [arrived.context.input_ids],
+                    #         dtype=torch.long,
+                    #         device=self.device,
+                    #     ),
+                    #     eos_id=eos_id,
+                    # )
+                    # # 把新请求合并进活跃 Batch
+                    # state = merge_batch_step_states(
+                    #     state,
+                    #     new_state,
+                    #     device=self.device,
+                    # )
+                    # # 把当前 BatchStepState 中每个请求的执行结果，按 request_id 登记到 all_results 中。
+                    # self._capture_state(state)
+                    #
+                    # result = all_results[arrived.spec.request_id]
+                    step_tokens_used += prefill_tokens
                     new_state = start_batch_step(
                         self.model,
                         [arrived.context],
@@ -472,16 +788,29 @@ class ContinuousBatchRunner:
                         ),
                         eos_id=eos_id,
                     )
-                    # 把新请求合并进活跃 Batch
-                    state = merge_batch_step_states(
-                        state,
-                        new_state,
-                        device=self.device,
-                    )
-                    # 把当前 BatchStepState 中每个请求的执行结果，按 request_id 登记到 all_results 中。
-                    self._capture_state(state)
+                    self._capture_state(new_state)
 
-                    result = all_results[arrived.spec.request_id]
+                    result = all_results[
+                        arrived.spec.request_id
+                    ]
+                    completed_on_prefill = (
+                        result.finish_reason == "eos"
+                        or len(result.generated_token_ids)
+                        >= arrived.spec.num_tokens
+                    )
+
+                    if completed_on_prefill:
+                        # EOS 已保存 KV；长度 1 的普通首 Token
+                        # 还需要从 new_state 拆出单请求 KV。
+                        finalize_batch_step(new_state)
+                    else:
+                        state = merge_batch_step_states(
+                            state,
+                            new_state,
+                            device=self.device,
+                        )
+                        self._capture_state(state)
+
                     token_events.append(ContinuousTokenEvent(
                         step=step,
                         request_id=arrived.spec.request_id,
@@ -494,6 +823,7 @@ class ContinuousBatchRunner:
                         step=step,
                         action="prefill",
                         request_ids=(arrived.spec.request_id,),
+                        input_tokens=prefill_tokens,
                     ))
 
             # state != null && state.active_indices.length() > 0
@@ -504,12 +834,18 @@ class ContinuousBatchRunner:
                     state.contexts[index].request_id
                     for index in state.active_indices
                 )
+                decode_input_tokens = (
+                    len(active_request_ids)
+                    if had_active
+                    else 0
+                )
                 # 记录 decode 事件 本步安排了哪些请求参与 Decode。
                 # 这里先记录 Decode 事件，主要是为了保存本次 Decode 开始前的参与者名单, 因为 Decode 过程中可能有请求 EOS
                 events.append(ContinuousScheduleEvent(
                     step=step,
                     action="decode",
                     request_ids=active_request_ids,
+                    input_tokens=decode_input_tokens,
                 ))
                 # 只有本轮开始时就存在的 Batch，才在本步额外推进 Decode；本轮刚启动的 Batch，已经完成首 Token，不再重复推进。
                 # TODO 这里有个语义问题和 Scheduler的step的定义，后面再说
@@ -520,6 +856,19 @@ class ContinuousBatchRunner:
                         )
                         for request_id in active_request_ids
                     }
+
+                    if (
+                        self.max_tokens_per_step is not None
+                        and step_tokens_used + decode_input_tokens
+                        > self.max_tokens_per_step
+                    ):
+                        raise RuntimeError(
+                            "Decode 超出每步 Token 预算，"
+                            "说明准入预留存在错误"
+                        )
+
+                    step_tokens_used += decode_input_tokens
+
 
                     decode_one_step(
                         self.model,

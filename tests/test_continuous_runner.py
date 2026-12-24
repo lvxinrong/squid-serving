@@ -1,87 +1,15 @@
-import threading
 import torch
-from squid_serving.batch_types import BatchRequestContext
-from squid_serving.scheduler.continuous import ContinuousRequestSpec
 from squid_serving.batch_step import (
     decode_one_step,
     finalize_batch_step,
     merge_batch_step_states,
-    start_batch_step,
+    start_batch_step, start_chunked_batch_step,
 )
 from squid_serving.scheduler.continuous_runner import (
     ContinuousBatchRunner,
-    ContinuousExecutionRequest,
     _remove_finished,
 )
-from squid_serving.scheduler.continuous_worker import (
-    ContinuousBatchWorker,
-)
-
-class ContinuousFakeModel:
-    def __init__(self):
-        self.calls = 0
-
-    def __call__(
-        self,
-        input_ids,
-        past_kv=None,
-        use_cache=False,
-        position_offset=0,
-        position_offsets=None,
-        history_mask=None,
-    ):
-        assert use_cache is True
-
-        self.calls += 1
-        batch_size, input_length = input_ids.shape
-        past_length = (
-            past_kv[0][0].shape[2]
-            if past_kv is not None
-            else 0
-        )
-
-        if history_mask is not None:
-            assert history_mask.shape == (
-                batch_size,
-                past_length,
-            )
-
-        computed = (
-            past_length + input_length
-            if past_kv is not None
-            else input_length
-        )
-
-        logits = torch.zeros(batch_size, 1, 16)
-        for row in range(batch_size):
-            next_id = (input_ids[row, -1].item() + 1) % 16
-            logits[row, 0, next_id] = 1.0
-
-        key = torch.full(
-            (batch_size, 1, computed, 1),
-            float(computed),
-        )
-        value = torch.full(
-            (batch_size, 1, computed, 1),
-            float(computed + 1),
-        )
-        return logits, [(key, value)]
-
-
-def make_request(request_id, original_index, arrival, tokens, input_ids):
-    return ContinuousExecutionRequest(
-        spec=ContinuousRequestSpec(
-            request_id=request_id,
-            arrival_step=arrival,
-            num_tokens=tokens,
-        ),
-        context=BatchRequestContext(
-            request_id=request_id,
-            session_id=f"session-{request_id}",
-            original_index=original_index,
-            input_ids=input_ids,
-        ),
-    )
+from continuous_runner_support import ContinuousFakeModel, make_request
 
 
 def test_continuous_runner_joins_c_and_finishes_independently():
@@ -159,6 +87,7 @@ def test_batch_step_supports_noncontiguous_original_indices():
     assert merged.results[0].generated_token_ids == [2, 3]
     assert merged.results[1].generated_token_ids == [6, 7]
 
+
 def test_remove_finished_separates_global_and_local_indices():
     model = ContinuousFakeModel()
     state = start_batch_step(
@@ -182,6 +111,7 @@ def test_remove_finished_separates_global_and_local_indices():
     assert state.next_tokens.reshape(-1).tolist() == [2]
     assert state.results[0].past_kv is None
     assert state.results[1].past_kv is not None
+
 
 def test_runner_accepts_submit_between_steps():
     model = ContinuousFakeModel()
@@ -395,308 +325,66 @@ def test_drain_finished_transfers_ownership_and_compacts_state():
     assert set(runner.all_results) == {"B", "C"}
 
 
-def test_token_events_cover_prefill_and_shared_decode():
-    model = ContinuousFakeModel()
-    runner = ContinuousBatchRunner(
-        model=model,
-        requests=[],
-        device=torch.device("cpu"),
-        max_batch_size=3,
+def test_chunked_prefill_matches_full_prefill():
+    context = make_request(
+        "C",
+        0,
+        0,
+        3,
+        [9, 10, 11, 12],
+    ).context
+    input_ids = torch.tensor(
+        [[9, 10, 11, 12]],
+        dtype=torch.long,
     )
 
-    runner.submit("A", "session-A", [1], 3)
-    runner.submit("B", "session-B", [5], 4)
-
-    runner.run_step()
-    runner.run_step()
-    runner.submit("C", "session-C", [9, 10], 3)
-
-    while runner._has_work():
-        runner.run_step()
-
-    token_events = runner.drain_token_events()
-
-    assert [
-        (
-            event.step,
-            event.request_id,
-            event.token_id,
-            event.phase,
-        )
-        for event in token_events
-    ] == [
-        (0, "A", 2, "prefill"),
-        (0, "B", 6, "prefill"),
-        (1, "A", 3, "decode"),
-        (1, "B", 7, "decode"),
-        (2, "C", 11, "prefill"),
-        (2, "A", 4, "decode"),
-        (2, "B", 8, "decode"),
-        (2, "C", 12, "decode"),
-        (3, "B", 9, "decode"),
-        (3, "C", 13, "decode"),
-    ]
-
-    assert runner.drain_token_events() == ()
-
-def test_token_events_include_final_eos_token():
-    model = ContinuousFakeModel()
-    runner = ContinuousBatchRunner(
-        model=model,
-        requests=[],
-        device=torch.device("cpu"),
+    full_model = ContinuousFakeModel()
+    full_state = start_batch_step(
+        full_model,
+        [context],
+        input_ids,
     )
 
-    runner.submit(
-        request_id="A",
-        session_id="session-A",
-        input_ids=[1],
-        num_tokens=5,
-    )
-    run_result = runner.run(eos_id=3)
+    assert full_model.calls == 1
+    assert full_state.results[0].generated_token_ids == [13]
+    assert full_state.results[0].num_computed_tokens == 4
 
-    assert model.calls == 2
-    assert run_result.results[0].generated_token_ids == [2, 3]
-    assert run_result.results[0].finish_reason == "eos"
-
-    token_events = runner.drain_token_events()
-    assert [
-        (
-            event.step,
-            event.request_id,
-            event.token_id,
-            event.phase,
-        )
-        for event in token_events
-    ] == [
-        (0, "A", 2, "prefill"),
-        (1, "A", 3, "decode"),
-    ]
-
-    assert runner.drain_token_events() == ()
-
-
-def test_worker_accepts_submit_during_decode():
-    decode_started = threading.Event()
-    release_decode = threading.Event()
-
-    class GatedModel(ContinuousFakeModel):
-        def __call__(
-            self,
+    for chunk_size in (1, 2, 3, 4, 6):
+        chunked_model = ContinuousFakeModel()
+        chunked_state = start_chunked_batch_step(
+            chunked_model,
+            context,
             input_ids,
-            past_kv=None,
-            **kwargs,
-        ):
-            if (
-                past_kv is not None
-                and not release_decode.is_set()
-            ):
-                decode_started.set()
-                if not release_decode.wait(timeout=5):
-                    raise RuntimeError("等待 Decode 释放超时")
-
-            return super().__call__(
-                input_ids,
-                past_kv=past_kv,
-                **kwargs,
-            )
-
-    model = GatedModel()
-    runner = ContinuousBatchRunner(
-        model=model,
-        requests=[],
-        device=torch.device("cpu"),
-        max_batch_size=3,
-    )
-    worker = ContinuousBatchWorker(runner)
-    worker.start()
-
-    try:
-        worker.submit("A", "session-A", [1], 3)
-        worker.submit("B", "session-B", [5], 4)
-
-        assert decode_started.wait(timeout=2)
-
-        # 此时 Worker 仍阻塞在 Decode Forward 中。
-        # 当前线程只向 incoming Queue 写入 C，不直接触碰 Runner。
-        worker.submit("C", "session-C", [9, 10], 3)
-        release_decode.set()
-
-        contexts = {}
-        completions = {}
-        for _ in range(3):
-            context, result = worker.get_completion(timeout=5)
-            contexts[context.request_id] = context
-            completions[context.request_id] = result
-
-        token_events = [
-            worker.get_token_event(timeout=5)
-            for _ in range(10)
-        ]
-    finally:
-        release_decode.set()
-        worker.close()
-
-    assert model.calls == 5
-    assert {
-        request_id: context.original_index
-        for request_id, context in contexts.items()
-    } == {
-        "A": 0,
-        "B": 1,
-        "C": 2,
-    }
-
-    assert {
-        request_id: result.generated_token_ids
-        for request_id, result in completions.items()
-    } == {
-        "A": [2, 3, 4],
-        "B": [6, 7, 8, 9],
-        "C": [11, 12, 13],
-    }
-
-    event_token_ids = {
-        "A": [],
-        "B": [],
-        "C": [],
-    }
-    for event in token_events:
-        event_token_ids[event.request_id].append(
-            event.token_id
+            chunk_size=chunk_size,
         )
 
-    assert event_token_ids == {
-        "A": [2, 3, 4],
-        "B": [6, 7, 8, 9],
-        "C": [11, 12, 13],
-    }
+        expected_calls = (
+            input_ids.shape[1] + chunk_size - 1
+        ) // chunk_size
+        assert chunked_model.calls == expected_calls
 
-    schedule_events = worker.drain_schedule_events()
-    assert any(
-        event.step == 2
-        and event.action == "prefill"
-        and event.request_ids == ("C",)
-        for event in schedule_events
-    )
+        chunked_result = chunked_state.results[0]
+        full_result = full_state.results[0]
 
-def test_cancel_active_request_preserves_other_rows():
-    model = ContinuousFakeModel()
-    runner = ContinuousBatchRunner(
-        model=model,
-        requests=[],
-        device=torch.device("cpu"),
-    )
+        assert chunked_result.generated_token_ids == [13]
+        assert chunked_result.generated_token_ids == (
+            full_result.generated_token_ids
+        )
+        assert chunked_result.num_computed_tokens == 4
+        assert chunked_state.position_offsets == [4]
+        assert chunked_state.history_mask.tolist() == [
+            [True, True, True, True]
+        ]
 
-    runner.submit("A", "session-A", [1], 3)
-    runner.submit("B", "session-B", [5], 4)
-    runner.run_step()
-
-    assert runner.cancel("A") is True
-    assert runner.cancel("A") is False
-
-    completed = runner.drain_finished()
-    assert len(completed) == 1
-
-    context_a, result_a = completed[0]
-    assert context_a.request_id == "A"
-    assert result_a.generated_token_ids == [2]
-    assert result_a.finish_reason == "cancelled"
-    assert result_a.past_kv is not None
-
-    assert runner.state is not None
-    assert [
-        context.request_id
-        for context in runner.state.contexts
-    ] == ["B"]
-    assert runner.state.active_indices == [0]
-
-    run_result = runner.run()
-
-    assert model.calls == 4
-    assert len(run_result.results) == 1
-    assert run_result.results[0].generated_token_ids == [
-        6, 7, 8, 9,
-    ]
-    assert run_result.results[0].finish_reason == "length"
-
-
-def test_cancel_waiting_request_skips_prefill():
-    model = ContinuousFakeModel()
-    runner = ContinuousBatchRunner(
-        model=model,
-        requests=[],
-        device=torch.device("cpu"),
-    )
-
-    runner.submit("A", "session-A", [1], 3)
-    runner.submit("B", "session-B", [5], 4)
-    runner.run_step()
-
-    runner.submit("C", "session-C", [9, 10], 3)
-
-    assert runner.cancel("C") is True
-    assert runner.cancel("C") is False
-    assert runner.cancel("missing") is False
-
-    completed = runner.drain_finished()
-    assert len(completed) == 1
-
-    context_c, result_c = completed[0]
-    assert context_c.request_id == "C"
-    assert result_c.generated_token_ids == []
-    assert result_c.past_kv is None
-    assert result_c.num_computed_tokens == 0
-    assert result_c.finish_reason == "cancelled"
-
-    assert all(
-        request.spec.request_id != "C"
-        for request in runner.waiting
-    )
-
-    run_result = runner.run()
-
-    assert model.calls == 4
-    assert [
-        result.generated_token_ids
-        for result in run_result.results
-    ] == [
-        [2, 3, 4],
-        [6, 7, 8, 9],
-    ]
-
-def test_worker_publishes_cancel_without_another_forward():
-    model = ContinuousFakeModel()
-    runner = ContinuousBatchRunner(
-        model=model,
-        requests=[],
-        device=torch.device("cpu"),
-    )
-
-    runner.submit("A", "session-A", [1], 3)
-    runner.run_step()
-    assert model.calls == 1
-
-    worker = ContinuousBatchWorker(runner)
-    worker.cancel("A")
-    worker.start()
-
-    try:
-        context, result = worker.get_completion(timeout=2)
-        token_event = worker.get_token_event(timeout=2)
-    finally:
-        worker.close()
-
-    assert context.request_id == "A"
-    assert result.generated_token_ids == [2]
-    assert result.finish_reason == "cancelled"
-    assert result.past_kv is not None
-
-    assert token_event.request_id == "A"
-    assert token_event.token_id == 2
-    assert token_event.phase == "prefill"
-
-    assert model.calls == 1
-    assert runner.state is None
-    assert runner._has_work() is False
-
+        for chunked_layer, full_layer in zip(
+            chunked_state.past_kv,
+            full_state.past_kv,
+        ):
+            for chunked_tensor, full_tensor in zip(
+                chunked_layer,
+                full_layer,
+            ):
+                torch.testing.assert_close(
+                    chunked_tensor,
+                    full_tensor,
+                )

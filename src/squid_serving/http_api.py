@@ -37,11 +37,14 @@ from squid_serving.batch_types import BatchRequestContext
 from squid_serving.continuous_http import (
     ContinuousHTTPHandlerMixin,
 )
+from time import monotonic
 
 
 
 
 
+def _to_milliseconds(seconds):
+    return round(seconds * 1000, 3)
 
 class GenerationRequestHandler(ContinuousHTTPHandlerMixin, BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -120,6 +123,8 @@ class GenerationRequestHandler(ContinuousHTTPHandlerMixin, BaseHTTPRequestHandle
             timeout_seconds=self.server.request_timeout_seconds,
         )
         scheduler = self.server.scheduler
+        enqueued_at = monotonic()
+        started_at = None
         ticket = scheduler.submit(schedule_request)
         request_timeout.start()
         acquired = False
@@ -128,6 +133,7 @@ class GenerationRequestHandler(ContinuousHTTPHandlerMixin, BaseHTTPRequestHandle
             try:
                 scheduler.acquire(ticket)
                 acquired = True
+                started_at = monotonic()
             except RequestCancelledError:
                 if request_timeout.expired:
                     status = 504
@@ -145,6 +151,8 @@ class GenerationRequestHandler(ContinuousHTTPHandlerMixin, BaseHTTPRequestHandle
                 yield (
                     ticket if acquired else None,
                     request_timeout,
+                    enqueued_at,
+                    started_at,
                 )
             finally:
                 if acquired:
@@ -369,7 +377,7 @@ class GenerationRequestHandler(ContinuousHTTPHandlerMixin, BaseHTTPRequestHandle
         if self.path != "/v1/generate":
             self._send_json(404, {"error": "not_found"})
             return
-
+        request_arrived_at = monotonic()
 
         try:
             # 读取请求的body
@@ -409,8 +417,10 @@ class GenerationRequestHandler(ContinuousHTTPHandlerMixin, BaseHTTPRequestHandle
         )
 
         with self._monitored_slot(schedule_request) as (
-            ticket,
-            request_timeout,
+                ticket,
+                request_timeout,
+                enqueued_at,
+                started_at,
         ):
             # 表示请求在排队阶段已经因取消或超时而结束，并且响应已经发出，所以这里直接 return，不能再进入后面的生成流程。
             # ticket的创建是在 FIFOScheduler submit的时候 ticket = object()
@@ -565,6 +575,13 @@ class GenerationRequestHandler(ContinuousHTTPHandlerMixin, BaseHTTPRequestHandle
             #    ↓
             # 封装成 SSE 事件字节
             processor = OutputProcessor(tokenizer)
+
+            first_token_at = None
+            last_token_at = None
+            prefill_seconds = 0.0
+            decode_seconds = 0.0
+
+
             # 包含 yield 的函数，被调用时不会立刻执行函数体，而是先返回一个生成器对象。
             # 真正可以拿到 yield的返回的方式是 next(stream)
             # 生成器里的 return 用来结束迭代，返回值放在 StopIteration.value 中
@@ -589,13 +606,26 @@ class GenerationRequestHandler(ContinuousHTTPHandlerMixin, BaseHTTPRequestHandle
                             schedule_request.request_id
                         )
                     # 调用next(stream) 获取每次输出
+                    next_started_at = monotonic()
                     try:
-                        # 生成的next_token_id
                         token_id = next(stream)
                     except StopIteration as stop:
-                        # 生成结束后，通过StopIteration.value 获取 stream_generation 最终的return 内容
                         result = stop.value
                         break
+                    next_finished_at = monotonic()
+
+                    if first_token_at is None:
+                        first_token_at = next_finished_at
+                        prefill_seconds = (
+                            next_finished_at - next_started_at
+                        )
+                    else:
+                        decode_seconds += (
+                            next_finished_at - next_started_at
+                        )
+
+                    last_token_at = next_finished_at
+
 
                     # 单次生成之后 再次检查是否已经进入了 CANCELLING 类似对于整个generate过程增加了一个切面，再调用前和调用后都检查一下
                     # 显式写出的两个取消观察点
@@ -686,6 +716,62 @@ class GenerationRequestHandler(ContinuousHTTPHandlerMixin, BaseHTTPRequestHandle
                     actual_kv_bytes,
                     reservation,
                 )
+
+                finished_at = monotonic()
+                output_token_count = len(
+                    result.generated_token_ids
+                )
+
+                if output_token_count > 1:
+                    tpot_seconds = (
+                        (last_token_at - first_token_at)
+                        / (output_token_count - 1)
+                    )
+                else:
+                    tpot_seconds = None
+
+                generation_seconds = max(
+                    0.0,
+                    last_token_at - started_at,
+                )
+                output_tokens_per_second = (
+                    output_token_count / generation_seconds
+                    if generation_seconds > 0
+                    else None
+                )
+
+                timing_ms = {
+                    "enqueue": _to_milliseconds(
+                        enqueued_at - request_arrived_at
+                    ),
+                    "start": _to_milliseconds(
+                        started_at - request_arrived_at
+                    ),
+                    "first_token": _to_milliseconds(
+                        first_token_at - request_arrived_at
+                    ),
+                    "finish": _to_milliseconds(
+                        finished_at - request_arrived_at
+                    ),
+                    "queue": _to_milliseconds(
+                        started_at - enqueued_at
+                    ),
+                    "prefill": _to_milliseconds(
+                        prefill_seconds
+                    ),
+                    "decode": _to_milliseconds(
+                        decode_seconds
+                    ),
+                    "ttft": _to_milliseconds(
+                        first_token_at - request_arrived_at
+                    ),
+                    "tpot": (
+                        _to_milliseconds(tpot_seconds)
+                        if tpot_seconds is not None
+                        else None
+                    ),
+                }
+
                 # 提交生成结束后的写入事件，类似生成结束后的汇总信息
                 # 结果已经提交，现在向客户端投递本轮完成事件和统计信息。
                 writer.emit(sse_event({
@@ -698,6 +784,10 @@ class GenerationRequestHandler(ContinuousHTTPHandlerMixin, BaseHTTPRequestHandle
                     "kv_cache_bytes": actual_kv_bytes,
                     "budget_available_bytes": (
                         self.server.memory_budget.available_bytes
+                    ),
+                    "timing_ms": timing_ms,
+                    "output_tokens_per_second": (
+                        output_tokens_per_second
                     ),
                 }), timeout=self.server.output_put_timeout_seconds)
 

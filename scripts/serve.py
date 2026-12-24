@@ -120,11 +120,20 @@ def main():
     print("Squid-Serving listening on http://127.0.0.1:8000")
 
     try:
+        cache_lifecycle.start_sweeper(
+            interval_seconds=float(os.environ.get(
+                "SQUID_KV_SWEEP_INTERVAL_SECONDS",
+                "60",
+            ))
+        )
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
+        try:
+            server.server_close()
+        finally:
+            cache_lifecycle.close()
 
 
 if __name__ == "__main__":

@@ -8,6 +8,8 @@ from squid_serving.session import (
     InMemorySessionStore,
     SessionManager,
 )
+from threading import Event
+
 
 
 def make_entry() -> SessionCacheEntry:
@@ -101,3 +103,44 @@ def test_delete_only_removes_cache_not_session_history():
         {"role": "assistant", "content": "world"},
     ]
     assert budget.available_bytes == 100
+
+
+def test_background_sweeper_evicts_without_lazy_get():
+    class ObservedLifecycle(TTLCacheLifecycle):
+        def __init__(self, *args, **kwargs):
+            self.evicted = Event()
+            super().__init__(*args, **kwargs)
+
+        def evict_expired(self):
+            expired = super().evict_expired()
+            if expired:
+                self.evicted.set()
+            return expired
+
+    now = [0.0]
+    cache_manager = InMemoryKVCacheManager()
+    budget = MemoryBudgetManager(100)
+    lifecycle = ObservedLifecycle(
+        cache_manager,
+        budget,
+        ttl_seconds=10,
+        clock=lambda: now[0],
+    )
+
+    lifecycle.save("session-a", make_entry())
+    with budget.reservation(50) as reservation:
+        budget.commit_session("session-a", 50, reservation)
+
+    assert budget.available_bytes == 50
+    now[0] = 10
+
+    lifecycle.start_sweeper(interval_seconds=0.01)
+    try:
+        assert lifecycle.evicted.wait(timeout=1)
+    finally:
+        lifecycle.close()
+
+    # 直接读取底层 CacheManager，避免触发 lifecycle.get 的惰性淘汰。
+    assert cache_manager.get("session-a") is None
+    assert budget.available_bytes == 100
+    assert lifecycle.last_used("session-a") is None

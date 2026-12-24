@@ -393,3 +393,79 @@ def finalize_batch_step(
         )
 
     return state
+
+
+def start_chunked_batch_step(
+    model,
+    context: BatchRequestContext,
+    input_ids: torch.Tensor,
+    chunk_size: int,
+    eos_id: int | None = None,
+) -> BatchStepState:
+    if input_ids.ndim != 2 or input_ids.shape[0] != 1:
+        raise ValueError("Chunked Prefill 当前仅支持 [1, T]")
+    if input_ids.shape[1] < 1:
+        raise ValueError("输入 Token 不能为空")
+    if chunk_size < 1:
+        raise ValueError("chunk_size 必须大于 0")
+
+    input_length = input_ids.shape[1]
+    past_kv = None
+    logits = None
+
+    for start in range(0, input_length, chunk_size):
+        end = min(start + chunk_size, input_length)
+        chunk = input_ids[:, start:end]
+
+        with torch.no_grad():
+            logits, past_kv = model(
+                chunk,
+                past_kv=past_kv,
+                use_cache=True,
+                position_offsets=[start],
+            )
+
+    return complete_chunked_batch_step(
+        context,
+        input_ids,
+        past_kv,
+        logits,
+        eos_id,
+    )
+
+def complete_chunked_batch_step(
+        context: BatchRequestContext,
+        input_ids: torch.Tensor,
+        past_kv,
+        logits: torch.Tensor,
+        eos_id: int | None = None,
+) -> BatchStepState:
+
+    input_length = input_ids.shape[1]
+
+    state = BatchStepState(
+        contexts=[context],
+        active_indices=[0],
+        next_tokens=input_ids[:, :1],
+        past_kv=past_kv,
+        position_offsets=[input_length],
+        history_mask=torch.ones(
+            (1, input_length),
+            dtype=torch.bool,
+            device=input_ids.device,
+        ),
+        results=[
+            BatchRequestResult(
+                generated_token_ids=[],
+                past_kv=None,
+                num_computed_tokens=input_length,
+                finish_reason="length",
+            )
+        ],
+    )
+
+    return _sample_and_filter(
+        state,
+        logits,
+        eos_id,
+    )

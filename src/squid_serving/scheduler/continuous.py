@@ -26,6 +26,7 @@ class ContinuousScheduleEvent:
     action: str
     # 哪些请求参与了这件事
     request_ids: tuple[str, ...]
+    input_tokens: int = 0
 
 
 class ContinuousBatchScheduler:

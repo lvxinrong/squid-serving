@@ -1,6 +1,5 @@
 import time
-from threading import Lock
-
+from threading import Event, Lock, Thread
 from squid_serving.cache import (
     InMemoryKVCacheManager,
     SessionCacheEntry,
@@ -29,6 +28,51 @@ class TTLCacheLifecycle:
         # 记录最近使用过的session_id 用于统计超过 ttl的session
         self._last_used = {}
         self._lock = Lock()
+        self._stop_sweeper = Event()
+        self._sweeper_thread = None
+        self.sweeper_error = None
+
+
+    def start_sweeper(self, interval_seconds: float = 60.0):
+        if interval_seconds <= 0:
+            raise ValueError("巡检间隔必须大于 0")
+        if self._sweeper_thread is not None:
+            raise RuntimeError("TTL 巡检已经启动")
+
+        self.sweeper_error = None
+        self._stop_sweeper.clear()
+        self._sweeper_thread = Thread(
+            target=self._run_sweeper,
+            args=(interval_seconds,),
+            name="ttl-cache-sweeper",
+            daemon=True,
+        )
+        self._sweeper_thread.start()
+
+    def close(self):
+        thread = self._sweeper_thread
+        if thread is None:
+            return
+
+        self._stop_sweeper.set()
+        thread.join()
+        self._sweeper_thread = None
+
+        if self.sweeper_error is not None:
+            raise RuntimeError("TTL 巡检执行失败") from (
+                self.sweeper_error
+            )
+
+    def _run_sweeper(self, interval_seconds: float):
+        try:
+            while not self._stop_sweeper.wait(
+                interval_seconds
+            ):
+                self.evict_expired()
+        except Exception as error:
+            self.sweeper_error = error
+
+
 
     # 把kv cache的 save封装起来
     # 并记录当前save的时间

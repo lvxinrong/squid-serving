@@ -11,6 +11,8 @@ from squid_serving.stream_buffer import (
     QueueFullError,
     StreamEventBuffer,
 )
+from threading import Timer
+
 
 
 class ContinuousHTTPHandlerMixin:
@@ -61,28 +63,52 @@ class ContinuousHTTPHandlerMixin:
             })
             return
 
-        self.close_connection = True
-        self.send_response(200)
-        self.send_header(
-            "Content-Type",
-            "text/event-stream; charset=utf-8",
-        )
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("X-Accel-Buffering", "no")
-        self.send_header("Connection", "close")
-        self.send_header("X-Request-ID", request_id)
-        self.end_headers()
-
-        writer = SSEWriter(
-            StreamEventBuffer(self.server.output_queue_size),
-            self._write_sse,
-            abort=self._abort_connection,
-            on_error=lambda error: dispatcher.worker.cancel(
-                request_id
+        request_timeout = Timer(
+            self.server.request_timeout_seconds,
+            lambda: dispatcher.worker.cancel(
+                request_id,
+                finish_reason="timeout",
             ),
         )
-        writer.start()
-        processor = OutputProcessor(self.server.tokenizer)
+        request_timeout.daemon = True
+        request_timeout.start()
+
+
+        writer = None
+        try:
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header(
+                "Content-Type",
+                "text/event-stream; charset=utf-8",
+            )
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.send_header("X-Request-ID", request_id)
+            self.end_headers()
+
+            writer = SSEWriter(
+                StreamEventBuffer(
+                    self.server.output_queue_size
+                ),
+                self._write_sse,
+                abort=self._abort_connection,
+                on_error=lambda error: (
+                    dispatcher.worker.cancel(request_id)
+                ),
+            )
+            writer.start()
+            processor = OutputProcessor(
+                self.server.tokenizer
+            )
+        except Exception:
+            request_timeout.cancel()
+            dispatcher.worker.cancel(request_id)
+            if writer is not None:
+                writer.abort()
+            raise
+
 
         try:
             while True:
@@ -167,6 +193,7 @@ class ContinuousHTTPHandlerMixin:
             except (BrokenPipeError, ConnectionResetError):
                 pass
         finally:
+            request_timeout.cancel()
             writer.close()
             writer.join(timeout=1)
             if writer.thread.is_alive():
