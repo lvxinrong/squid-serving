@@ -10,6 +10,14 @@ from squid_serving.scheduler.continuous_runner import (
     _remove_finished,
 )
 from continuous_runner_support import ContinuousFakeModel, make_request
+from squid_serving.block_manager import BlockManager
+from squid_serving.paged_kv import PagedKVStore
+import pytest
+
+from squid_serving.block_manager import (
+    BlockPoolExhausted,
+)
+
 
 
 def test_joined_request_first_token_eos_skips_decode():
@@ -540,3 +548,295 @@ def test_cancel_chunked_prefill_releases_progress():
 
     assert runner._has_work() is False
     assert model.calls == 1
+
+
+def test_paged_chunked_prefill_uses_store_and_releases():
+    model = ContinuousFakeModel()
+    manager = BlockManager(
+        num_blocks=3,
+        block_size=2,
+    )
+    store = PagedKVStore(manager)
+    runner = ContinuousBatchRunner(
+        model=model,
+        requests=[
+            make_request(
+                "A",
+                0,
+                0,
+                1,
+                [1, 2, 3, 4, 5],
+            ),
+        ],
+        device=torch.device("cpu"),
+        max_batch_size=1,
+        max_tokens_per_step=2,
+        paged_kv_store=store,
+    )
+
+    runner.run_step()
+    assert runner.chunked_prefill.next_index == 2
+    assert runner.chunked_prefill.past_kv is None
+    assert store.valid_token_count("A") == 2
+    assert manager.block_table("A") == (0,)
+
+    runner.run_step()
+    assert runner.chunked_prefill.next_index == 4
+    assert store.valid_token_count("A") == 4
+    assert manager.block_table("A") == (0, 1)
+
+    runner.run_step()
+    assert runner.chunked_prefill is None
+    assert manager.free_block_count == 3
+
+    run_result = runner.run()
+    result = run_result.results[0]
+    assert result.generated_token_ids == [6]
+    assert result.num_computed_tokens == 5
+    assert result.past_kv is not None
+    assert model.calls == 3
+
+
+def test_cancel_paged_chunked_prefill_releases_blocks():
+    model = ContinuousFakeModel()
+    manager = BlockManager(
+        num_blocks=3,
+        block_size=2,
+    )
+    store = PagedKVStore(manager)
+    runner = ContinuousBatchRunner(
+        model=model,
+        requests=[
+            make_request(
+                "A",
+                0,
+                0,
+                3,
+                [1, 2, 3, 4, 5],
+            ),
+        ],
+        device=torch.device("cpu"),
+        max_batch_size=1,
+        max_tokens_per_step=2,
+        paged_kv_store=store,
+    )
+
+    runner.run_step()
+    assert store.valid_token_count("A") == 2
+    assert manager.free_block_count == 2
+
+    assert runner.cancel("A") is True
+    assert runner.chunked_prefill is None
+    assert manager.free_block_count == 3
+
+    completed = runner.drain_finished()
+    assert len(completed) == 1
+
+    _, result = completed[0]
+    assert result.num_computed_tokens == 2
+    assert result.finish_reason == "cancelled"
+    assert result.past_kv[0][0].shape[2] == 2
+
+
+def test_paged_chunked_prefill_preserves_active_decode_schedule():
+    def make_runner(store=None):
+        return ContinuousBatchRunner(
+            model=ContinuousFakeModel(),
+            requests=[
+                make_request("A", 0, 0, 4, [1]),
+                make_request(
+                    "B",
+                    1,
+                    1,
+                    3,
+                    [9, 10, 11, 12, 13],
+                ),
+            ],
+            device=torch.device("cpu"),
+            max_batch_size=2,
+            max_tokens_per_step=4,
+            paged_kv_store=store,
+        )
+
+    baseline_runner = make_runner()
+    baseline_result = baseline_runner.run()
+    baseline_tokens = baseline_runner.drain_token_events()
+
+    manager = BlockManager(
+        num_blocks=6,
+        block_size=2,
+    )
+    store = PagedKVStore(manager)
+    paged_runner = make_runner(store)
+    paged_result = paged_runner.run()
+    paged_tokens = paged_runner.drain_token_events()
+
+    assert paged_result.events == baseline_result.events
+    assert paged_tokens == baseline_tokens
+    assert manager.free_block_count == 6
+
+    for paged, baseline in zip(
+        paged_result.results,
+        baseline_result.results,
+    ):
+        assert paged.generated_token_ids == (
+            baseline.generated_token_ids
+        )
+        assert paged.num_computed_tokens == (
+            baseline.num_computed_tokens
+        )
+        assert paged.finish_reason == (
+            baseline.finish_reason
+        )
+
+def test_cancel_active_paged_request_releases_sequence():
+    model = ContinuousFakeModel()
+    manager = BlockManager(
+        num_blocks=2,
+        block_size=2,
+    )
+    store = PagedKVStore(manager)
+    runner = ContinuousBatchRunner(
+        model=model,
+        requests=[
+            make_request(
+                "A",
+                0,
+                0,
+                4,
+                [1],
+            ),
+        ],
+        device=torch.device("cpu"),
+        max_batch_size=1,
+        paged_kv_store=store,
+    )
+
+    runner.run_step()
+    assert store.valid_token_count("A") == 1
+    assert manager.free_block_count == 1
+
+    runner.run_step()
+    assert store.valid_token_count("A") == 2
+    assert manager.free_block_count == 1
+
+    assert runner.cancel("A") is True
+    assert runner.state is None
+    assert manager.free_block_count == 2
+
+    completed = runner.drain_finished()
+    assert len(completed) == 1
+
+    _, result = completed[0]
+    assert result.num_computed_tokens == 2
+    assert result.finish_reason == "cancelled"
+    assert result.past_kv is not None
+
+def test_paged_normal_join_matches_continuous_baseline():
+    def make_runner(store=None):
+        return ContinuousBatchRunner(
+            model=ContinuousFakeModel(),
+            requests=[
+                make_request("A", 0, 0, 3, [1]),
+                make_request("B", 1, 1, 3, [5]),
+            ],
+            device=torch.device("cpu"),
+            max_batch_size=2,
+            paged_kv_store=store,
+        )
+
+    baseline_runner = make_runner()
+    baseline = baseline_runner.run()
+    baseline_tokens = baseline_runner.drain_token_events()
+
+    manager = BlockManager(
+        num_blocks=4,
+        block_size=2,
+    )
+    store = PagedKVStore(manager)
+
+    paged_runner = make_runner(store)
+    paged = paged_runner.run()
+    paged_tokens = paged_runner.drain_token_events()
+
+    assert paged.events == baseline.events
+    assert paged_tokens == baseline_tokens
+    assert manager.free_block_count == 4
+
+    for actual, expected in zip(
+        paged.results,
+        baseline.results,
+    ):
+        assert actual.generated_token_ids == (
+            expected.generated_token_ids
+        )
+        assert actual.num_computed_tokens == (
+            expected.num_computed_tokens
+        )
+        assert actual.finish_reason == (
+            expected.finish_reason
+        )
+
+
+def test_paged_initial_batch_first_token_eos_preserves_rows():
+    model = ContinuousFakeModel()
+    manager = BlockManager(
+        num_blocks=4,
+        block_size=2,
+    )
+    store = PagedKVStore(manager)
+
+    runner = ContinuousBatchRunner(
+        model=model,
+        requests=[
+            make_request("A", 0, 0, 3, [1]),
+            make_request("B", 1, 0, 3, [5]),
+        ],
+        device=torch.device("cpu"),
+        max_batch_size=2,
+        paged_kv_store=store,
+    )
+
+    run_result = runner.run(eos_id=2)
+    result_a, result_b = run_result.results
+
+    assert result_a.generated_token_ids == [2]
+    assert result_a.finish_reason == "eos"
+    assert result_a.num_computed_tokens == 1
+
+    assert result_b.generated_token_ids == [6, 7, 8]
+    assert result_b.finish_reason == "length"
+    assert result_b.num_computed_tokens == 3
+
+    assert model.calls == 3
+    assert manager.free_block_count == 4
+
+
+def test_paged_initial_prefill_capacity_failure_cleans_batch():
+    manager = BlockManager(
+        num_blocks=1,
+        block_size=2,
+    )
+    store = PagedKVStore(manager)
+
+    runner = ContinuousBatchRunner(
+        model=ContinuousFakeModel(),
+        requests=[
+            make_request("A", 0, 0, 3, [1, 2]),
+            make_request("B", 1, 0, 3, [5, 6]),
+        ],
+        device=torch.device("cpu"),
+        max_batch_size=2,
+        paged_kv_store=store,
+    )
+
+    with pytest.raises(BlockPoolExhausted):
+        runner.run_step()
+
+    assert manager.free_block_count == 1
+    assert store._lengths == {}
+
+    with pytest.raises(KeyError):
+        manager.block_table("A")
+    with pytest.raises(KeyError):
+        manager.block_table("B")

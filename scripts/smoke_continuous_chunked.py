@@ -1,5 +1,9 @@
 import torch
-
+from squid_serving.block_manager import BlockManager
+from squid_serving.paged_kv import PagedKVStore
+from squid_serving.batch_padding import (
+    remove_left_padding,
+)
 from smoke_continuous_worker import (
     MODEL_DIR,
     CountingModel,
@@ -56,7 +60,7 @@ def make_requests(inputs, num_tokens):
     return requests
 
 
-def run_scenario(model, inputs, num_tokens, token_budget):
+def run_scenario(model, inputs, num_tokens, token_budget, paged_kv_store=None,):
     model.calls = 0
     model.max_forward_input_tokens = 0
 
@@ -66,7 +70,9 @@ def run_scenario(model, inputs, num_tokens, token_budget):
         device=torch.device("cpu"),
         max_batch_size=2,
         max_tokens_per_step=token_budget,
+        paged_kv_store=paged_kv_store,
     )
+
     run_result = runner.run()
 
     token_steps = {"A": [], "B": []}
@@ -123,19 +129,29 @@ def main():
             token_budget=None,
         )
     )
-    (
-        chunked_results,
-        chunked_calls,
-        chunked_max_input,
-        chunked_steps,
-    ) = run_scenario(
+    chunked_results,chunked_calls,chunked_max_input,chunked_steps = run_scenario(
         model,
         inputs,
         num_tokens,
         token_budget=4,
     )
 
-    for actual_results in (full_results, chunked_results):
+    paged_manager = BlockManager(
+        num_blocks=6,
+        block_size=2,
+    )
+    paged_store = PagedKVStore(paged_manager)
+
+    paged_results,paged_calls,paged_max_input,paged_steps = run_scenario(
+        model,
+        inputs,
+        num_tokens,
+        token_budget=4,
+        paged_kv_store=paged_store,
+    )
+
+
+    for actual_results in (full_results, chunked_results, paged_results):
         for actual, expected in zip(
             actual_results,
             expected_results,
@@ -174,6 +190,45 @@ def main():
     assert full_max_input == 5
     assert chunked_max_input == 2
 
+    assert paged_steps == chunked_steps
+    assert paged_calls == chunked_calls == 8
+    assert paged_max_input == chunked_max_input == 2
+    assert paged_manager.free_block_count == 6
+
+    paged_kv_diffs = []
+
+    for paged, chunked in zip(
+        paged_results,
+        chunked_results,
+    ):
+        paged_physical = (
+            paged.past_kv[0][0].shape[2]
+        )
+        paged_padding = (
+            paged_physical
+            - paged.num_computed_tokens
+        )
+
+        chunked_physical = (
+            chunked.past_kv[0][0].shape[2]
+        )
+        chunked_padding = (
+            chunked_physical
+            - chunked.num_computed_tokens
+        )
+
+        chunked_unpadded = remove_left_padding(
+            chunked.past_kv,
+            chunked_padding,
+        )
+
+        paged_kv_diffs.append(compare_past(
+            paged.past_kv,
+            chunked_unpadded,
+            paged_padding,
+        ))
+
+
     # B 在 step 1 到达；分块使首 Token 推迟两个调度步，
     # 但 A 的输出节奏完全不变。
     assert full_steps["B"][0] - 1 == 0
@@ -188,6 +243,21 @@ def main():
     print(f"chunked_steps={chunked_steps}")
     print("Real Qwen continuous chunked prefill matches baselines")
 
+    print(f"paged_calls={paged_calls}")
+    print(f"paged_max_input={paged_max_input}")
+    print(f"paged_steps={paged_steps}")
+    print(
+        "paged_max_kv_diff="
+        f"{max(paged_kv_diffs)}"
+    )
+    print(
+        "paged_free_blocks="
+        f"{paged_manager.free_block_count}"
+    )
+    print(
+        "Real Qwen continuous Paged KV "
+        "matches the chunked baseline"
+    )
 
 if __name__ == "__main__":
     main()

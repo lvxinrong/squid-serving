@@ -15,6 +15,10 @@ from squid_serving.batch_padding import (
     remove_left_padding,
 )
 from squid_serving.cache import SessionCacheEntry
+from squid_serving.paged_batch import (
+    append_paged_batch_rows,
+    gather_paged_batch,
+)
 
 
 @dataclass
@@ -327,6 +331,7 @@ def decode_one_step(
     model,
     state: BatchStepState,
     eos_id: int | None = None,
+    paged_kv_store=None,
 ) -> BatchStepState:
     if not state.active_indices:
         raise ValueError("当前没有活跃请求")
@@ -342,6 +347,33 @@ def decode_one_step(
     # 同上
     if state.history_mask.shape[0] != batch_size:
         raise ValueError("history_mask 与活跃 Batch 不一致")
+
+    sequence_ids = None
+
+    if paged_kv_store is not None:
+        sequence_ids = [
+            state.contexts[index].request_id
+            for index in state.active_indices
+        ]
+        expected_lengths = [
+            paged_kv_store.valid_token_count(sequence_id)
+            for sequence_id in sequence_ids
+        ]
+
+        if state.position_offsets != expected_lengths:
+            raise ValueError(
+                "Decode 位置与 Paged KV 长度不一致"
+            )
+
+        state.past_kv, state.history_mask = (
+            gather_paged_batch(
+                paged_kv_store,
+                sequence_ids,
+                device=state.next_tokens.device,
+            )
+        )
+
+
     # decode 先用旧状态把当前 Token 送入模型，再提交这个 Token 带来的状态变化。
     with torch.no_grad():
         logits, past_kv = model(
@@ -352,6 +384,18 @@ def decode_one_step(
             history_mask = state.history_mask,
         )
     # 更新state的past_kv
+    if paged_kv_store is not None:
+        actual_lengths = [
+            offset + 1
+            for offset in state.position_offsets
+        ]
+        append_paged_batch_rows(
+            paged_kv_store,
+            sequence_ids,
+            past_kv,
+            actual_lengths,
+        )
+
     state.past_kv = past_kv
     # 更新state的各自序列中的绝对位置偏移
     state.position_offsets = [

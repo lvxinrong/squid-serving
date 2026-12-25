@@ -21,6 +21,11 @@ from squid_serving.scheduler.continuous import (
     ContinuousScheduleEvent,
 )
 from typing import Any
+from squid_serving.paged_kv import PagedKVStore
+from squid_serving.batch_padding import (
+    remove_left_padding,
+)
+
 
 # 调度信息和执行信息组合成 Runner 的一个输入
 # 一个对象负责调度时间与长度，另一个对象负责真实执行身份与输入；Runner 需要两者才能工作。
@@ -136,6 +141,7 @@ class ContinuousBatchRunner:
         device: torch.device, # device：执行设备；
         max_batch_size: int = 3, # max_batch_size：同时最多处理多少请求。
         max_tokens_per_step: int | None = None,
+        paged_kv_store: PagedKVStore | None = None,
     ):
 
         if max_batch_size < 1:
@@ -194,12 +200,163 @@ class ContinuousBatchRunner:
         self.step = 0
         self.chunked_prefill = None
 
+        self.paged_kv_store = paged_kv_store
+
+
     # 把当前 state 中每个请求的结果对象，按 request_id 登记到 self.all_results。这里保存的是结果对象引用，后续结果对象更新时，字典里的同一个对象也会体现变化。
     def _capture_state(self, current_state: BatchStepState):
         for index, context in enumerate(current_state.contexts):
             self.all_results[context.request_id] = (
                 current_state.results[index]
             )
+
+
+    def _new_chunked_prefill(self, request):
+        progress = ContinuousPrefillProgress(
+            request=request,
+            input_ids=torch.tensor(
+                [request.context.input_ids],
+                dtype=torch.long,
+                device=self.device,
+            ),
+            next_index=0,
+            past_kv=None,
+        )
+
+        if self.paged_kv_store is not None:
+            self.paged_kv_store.create_sequence(
+                request.spec.request_id
+            )
+
+        return progress
+
+    def _advance_chunked_prefill(
+        self,
+        progress,
+        chunk,
+    ):
+        start = progress.next_index
+
+        if self.paged_kv_store is None:
+            with torch.no_grad():
+                logits, past_kv = self.model(
+                    chunk,
+                    past_kv=progress.past_kv,
+                    use_cache=True,
+                    position_offsets=[start],
+                )
+            progress.past_kv = past_kv
+            return logits
+
+        sequence_id = progress.request.spec.request_id
+        old_length = self.paged_kv_store.valid_token_count(
+            sequence_id
+        )
+        if old_length != start:
+            raise RuntimeError(
+                "Paged KV 长度与 Prefill 进度不一致"
+            )
+
+        old_past = (
+            self.paged_kv_store.read_sequence(sequence_id)
+            if old_length > 0
+            else None
+        )
+
+        with torch.no_grad():
+            logits, past_kv = self.model(
+                chunk,
+                past_kv=old_past,
+                use_cache=True,
+                position_offsets=[start],
+            )
+
+        returned_length = past_kv[0][0].shape[2]
+        expected_length = start + chunk.shape[1]
+        if returned_length != expected_length:
+            raise RuntimeError(
+                "模型返回 KV 长度与 Chunk 进度不一致"
+            )
+
+        if old_length == 0:
+            self.paged_kv_store.write_sequence(
+                sequence_id,
+                past_kv,
+            )
+        else:
+            self.paged_kv_store.append_full_sequence(
+                sequence_id,
+                past_kv,
+            )
+
+        return logits
+
+    def _chunked_prefill_past(self, progress):
+        if self.paged_kv_store is None:
+            return progress.past_kv
+
+        if progress.next_index == 0:
+            return None
+
+        return self.paged_kv_store.read_sequence(
+            progress.request.spec.request_id
+        )
+
+    def _release_chunked_prefill(self, progress):
+        if self.paged_kv_store is not None:
+            self.paged_kv_store.release_sequence(
+                progress.request.spec.request_id
+            )
+
+    def _store_prefill_state(self, state):
+        if self.paged_kv_store is None:
+            return
+
+        prepared = []
+
+        for index, context in enumerate(state.contexts):
+            result = state.results[index]
+
+            if result.past_kv is not None:
+                past_kv = result.past_kv
+            else:
+                row = state.active_indices.index(index)
+                past_kv = _take_batch_row(
+                    state.past_kv,
+                    row,
+                )
+
+            physical_length = (
+                past_kv[0][0].shape[2]
+            )
+            pad_length = (
+                physical_length
+                - result.num_computed_tokens
+            )
+            if pad_length < 0:
+                raise ValueError(
+                    "Prefill KV 物理长度小于真实长度"
+                )
+
+            past_kv = remove_left_padding(
+                past_kv,
+                pad_length,
+            )
+            prepared.append((
+                context.request_id,
+                past_kv,
+            ))
+
+        self.paged_kv_store.write_batch(prepared)
+
+
+    def _release_paged_sequence(self, request_id: str):
+        if self.paged_kv_store is not None:
+            self.paged_kv_store.release_sequence(
+                request_id
+            )
+
+
 
     # 只要还有未到请求、等待准入请求或活跃 Batch，就返回 True。state 存在但 active_indices=[] 时，不表示还有活跃工作。
     def _has_work(self) -> bool:
@@ -271,9 +428,12 @@ class ContinuousBatchRunner:
             progress is not None
             and progress.request.spec.request_id == request_id
         ):
+            past_kv = self._chunked_prefill_past(progress)
+            self._release_chunked_prefill(progress)
+
             self.all_results[request_id] = BatchRequestResult(
                 generated_token_ids=[],
-                past_kv=progress.past_kv,
+                past_kv=past_kv,
                 num_computed_tokens=progress.next_index,
                 finish_reason=finish_reason,
             )
@@ -304,8 +464,11 @@ class ContinuousBatchRunner:
                 self.state,
                 {request.context.original_index},
             )
+            self._release_paged_sequence(request_id)
+
             if not self.state.active_indices:
                 self.state = None
+
         else:
             self.pending = [
                 pending for pending in self.pending
@@ -455,16 +618,7 @@ class ContinuousBatchRunner:
 
                 if progress is None:
                     request = waiting[0]
-                    progress = ContinuousPrefillProgress(
-                        request=request,
-                        input_ids=torch.tensor(
-                            [request.context.input_ids],
-                            dtype=torch.long,
-                            device=self.device,
-                        ),
-                        next_index=0,
-                        past_kv=None,
-                    )
+                    progress = self._new_chunked_prefill(request)
                     self.chunked_prefill = progress
 
                 input_length = progress.input_ids.shape[1]
@@ -475,15 +629,10 @@ class ContinuousBatchRunner:
                 )
                 chunk = progress.input_ids[:, start:end]
 
-                with torch.no_grad():
-                    logits, past_kv = self.model(
-                        chunk,
-                        past_kv=progress.past_kv,
-                        use_cache=True,
-                        position_offsets=[start],
-                    )
-
-                progress.past_kv = past_kv
+                logits = self._advance_chunked_prefill(
+                    progress,
+                    chunk,
+                )
                 progress.next_index = end
                 chunk_tokens = end - start
                 step_tokens_used += chunk_tokens
@@ -499,10 +648,11 @@ class ContinuousBatchRunner:
 
                 if end == input_length:
                     waiting.pop(0)
+                    past_kv = self._chunked_prefill_past(progress)
                     state = complete_chunked_batch_step(
                         progress.request.context,
                         progress.input_ids,
-                        progress.past_kv,
+                        past_kv,
                         logits,
                         eos_id=eos_id,
                     )
@@ -583,6 +733,7 @@ class ContinuousBatchRunner:
                     input_ids,
                     eos_id=eos_id,
                 )
+                self._store_prefill_state(state)
                 step_tokens_used += prefill_tokens
                 # 把当前 BatchStepState 中每个请求的执行结果，按 request_id 登记到 all_results 中。
                 self._capture_state(state)
@@ -637,16 +788,7 @@ class ContinuousBatchRunner:
 
                         if progress is None:
                             request = waiting[0]
-                            progress = ContinuousPrefillProgress(
-                                request=request,
-                                input_ids=torch.tensor(
-                                    [request.context.input_ids],
-                                    dtype=torch.long,
-                                    device=self.device,
-                                ),
-                                next_index=0,
-                                past_kv=None,
-                            )
+                            progress = self._new_chunked_prefill(request)
                             self.chunked_prefill = progress
 
                         input_length = (
@@ -661,15 +803,10 @@ class ContinuousBatchRunner:
                             :, start:end
                         ]
 
-                        with torch.no_grad():
-                            logits, past_kv = self.model(
-                                chunk,
-                                past_kv=progress.past_kv,
-                                use_cache=True,
-                                position_offsets=[start],
-                            )
-
-                        progress.past_kv = past_kv
+                        logits = self._advance_chunked_prefill(
+                            progress,
+                            chunk,
+                        )
                         progress.next_index = end
                         chunk_tokens = end - start
                         step_tokens_used += chunk_tokens
@@ -685,14 +822,13 @@ class ContinuousBatchRunner:
 
                         if end == input_length:
                             waiting.pop(0)
-                            new_state = (
-                                complete_chunked_batch_step(
-                                    progress.request.context,
-                                    progress.input_ids,
-                                    progress.past_kv,
-                                    logits,
-                                    eos_id=eos_id,
-                                )
+                            past_kv = self._chunked_prefill_past(progress)
+                            new_state = complete_chunked_batch_step(
+                                progress.request.context,
+                                progress.input_ids,
+                                past_kv,
+                                logits,
+                                eos_id=eos_id,
                             )
                             self._capture_state(new_state)
 
@@ -788,6 +924,7 @@ class ContinuousBatchRunner:
                         ),
                         eos_id=eos_id,
                     )
+                    self._store_prefill_state(new_state)
                     self._capture_state(new_state)
 
                     result = all_results[
@@ -869,11 +1006,11 @@ class ContinuousBatchRunner:
 
                     step_tokens_used += decode_input_tokens
 
-
                     decode_one_step(
                         self.model,
                         state,
                         eos_id=eos_id,
+                        paged_kv_store=self.paged_kv_store,
                     )
 
                     for request_id in active_request_ids:
@@ -934,6 +1071,8 @@ class ContinuousBatchRunner:
                         state,
                         finished_original_indices,
                     )
+                for request_id in newly_finished:
+                    self._release_paged_sequence(request_id)
             # 兜底，如果本轮请求都已经完成了finish事件 并且 active_indices.size() == 0
             # 当 state 存在但 active_indices 已为空，说明当前 Batch 没有活跃请求了，可以把它视为空闲。
             if state is not None and not state.active_indices:
